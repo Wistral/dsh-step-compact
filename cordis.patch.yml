@@ -17,12 +17,12 @@
 # declaring the row in a later layer alone makes this layer warn
 # `patch: entry "step-compact" not found`.
 #
-# Tune stepTokens/baseTokens by editing this file (the row below) — do NOT add
-# a second declaration in $DSH_HOME/profiles/<name>/cordis.patch.yml or in
-# $DSH_HOME/cordis.patch.yml.
+# Tune compactAtTokens/minIntervalMs by editing this file (the row below), or by
+# an id-targeted config row in $DSH_HOME/cordis.patch.yml — do NOT add a second
+# declaration of the row in $DSH_HOME/profiles/<name>/cordis.patch.yml.
 - insert:
     - id: step-compact
       name: 'dsh-step-compact'
       config:
-        baseTokens: 0
-        stepTokens: 50000
+        compactAtTokens: 100000
+        minIntervalMs: 60000

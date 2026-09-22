@@ -1,18 +1,17 @@
 /**
- * step-compact — 按「上下文累计 token 跨过 N 级台阶」触发一次压缩。
+ * step-compact — 上下文长度达到阈值时触发一次压缩。
  *
- * 判据：会话日志里提供方上报用量的累计和（uncachedInput + output + cacheRead +
- * cacheWrite，含命中缓存的 token），每跨过 stepTokens 的整数倍各触发一次。
- * 例：stepTokens=50000 → 累计过 50K 触发一次，过 100K 再触发一次，依此类推。
+ * 判据：**当前上下文长度**（下一次请求要发出去的 prompt 规模，tokenMeter 实测
+ * `totalTokens`，含命中缓存的输入）达到 `compactAtTokens` 就压一次。
  *
- * 基线：插件第一次看到某个会话时，把当前累计量当作 0 级台阶，之后只对「新跨过的」
- * 里程碑各压一次。装入之前已经跨过的历史台阶不补压——否则一个累计 20M 的老会话
- * 会在每个 pre-step 补一级，等于每步压缩一次（实测故障，见 README「已知缺陷」）。
+ * 不是累计用量：累计量只增不减，会把「每花掉 N token 压一次」变成硬配额；上下文
+ * 长度会随压缩回落，所以压完自动重新武装——回落以后再次涨到阈值才再压。
  *
- * 与内置 compaction-basic 的区别：后者按「当前请求占模型窗口的比例」判据，本插件
- * 按「整个会话累计消耗」判据——压缩不会让累计量回落，所以台阶是单向的里程碑。
+ * 与内置 compaction-basic 的区别：内置按窗口比例判据（默认 `窗口 × 0.8`，本机
+ * 1M 窗口即 800K 才动手），本插件给一个绝对值阈值，可以远早于它触发；内置仍是
+ * 兜底。两者都挂在 `agent/pre-step` 上，互不干扰。
  *
- * 挂载：host 半，无需 client 半。<50000, 50000, 200000>
+ * 挂载：host 半，无需 client 半。
  */
 export const name = 'step-compact'
 
@@ -24,44 +23,30 @@ export function apply(ctx, config) {
 	const log = (...args) => console.log('[step-compact]', ...args)
 	const warn = (...args) => console.warn('[step-compact]', ...args)
 	// 配置由 loader 作为 apply 的第二个参数下发（ctx.config 未 inject 时不可读）。
-	const { baseTokens = 0, stepTokens = 50000 } = config ?? {}
+	const { compactAtTokens = 100000, minIntervalMs = 60000 } = config ?? {}
 
-	if (!Number.isFinite(baseTokens) || baseTokens < 0) throw new Error('step-compact: baseTokens must be a non-negative number')
-	if (!Number.isFinite(stepTokens) || stepTokens <= 0) throw new Error('step-compact: stepTokens must be a positive number')
+	if (!Number.isFinite(compactAtTokens) || compactAtTokens <= 0) throw new Error('step-compact: compactAtTokens must be a positive number')
+	if (!Number.isFinite(minIntervalMs) || minIntervalMs < 0) throw new Error('step-compact: minIntervalMs must be a non-negative number')
 
-	/** session.id → 已经触发过的最高台阶序号（0 = 尚未跨过 base+step）。 */
-	const firedBracket = new Map()
-	/** session.id → 已经对齐过基线，避免把装上之前的里程碑逐级补压。 */
-	const baselined = new Set()
+	/** session.id → 是否处于「已回落到阈值以下」的待触发状态；false = 已压过，等回落。 */
+	const armed = new Map()
+	/** session.id → 上次尝试压缩的时间戳，用于节流空转。 */
+	const lastAttempt = new Map()
 	/** session.id → 压缩进行中，避免 pre-step 重入。 */
 	const inFlight = new Set()
 
-	/** 累计用量口径：四个互斥 bucket 之和，cacheRead/cacheWrite 即命中缓存的 token。 */
-	const cumulativeTokens = (session) => {
-		// stateOf 返回该 unit 的完整 host state（{ totals, last }），累计量在 totals 上。
-		const state = ctx.sessionProjections.stateOf(session, 'tokenUsage')
-		const totals = state?.totals
-		if (totals === undefined) return 0
-		return (totals.uncachedInputTokens ?? 0)
-			+ (totals.outputTokens ?? 0)
-			+ (totals.cacheReadTokens ?? 0)
-			+ (totals.cacheWriteTokens ?? 0)
-	}
-
-	/** 当前累计量已经跨到第几级台阶（0 = 一级都没到）。 */
-	const bracketOf = (total) => {
-		const crossed = total - baseTokens
-		return crossed < stepTokens ? 0 : Math.floor(crossed / stepTokens)
-	}
-
-	/** 每次尝试压缩打一行：累计量由哪几个 bucket 组成、跨到了哪一级台阶。 */
-	const logAttempt = (session, total, boundary, target) => {
-		const totals = ctx.sessionProjections.stateOf(session, 'tokenUsage')?.totals ?? {}
-		const parts = ['uncachedInput', 'output', 'cacheRead', 'cacheWrite']
-			.map((key) => `${key}=${totals[`${key}Tokens`] ?? 0}`)
-			.join(' ')
-		const window = ctx.sessionProjections.snapshot(session, ['contextPressure']).values.contextPressure?.contextWindow
-		log(`session ${session.id}: cumulative=${total} boundary=${boundary} bracket=${target} (${parts}) window=${window ?? 'unknown'}`)
+	/** 当前上下文长度：优先用 tokenMeter 实测（与内置同一口径），退回 contextPressure 投影。 */
+	const contextLength = (session) => {
+		const meter = ctx.get('tokenMeter')
+		if (meter !== undefined && typeof meter.measure === 'function') {
+			const measurement = meter.measure(session)
+			if (measurement !== undefined && Number.isFinite(measurement.totalTokens)) {
+				return { tokens: measurement.totalTokens, source: 'tokenMeter.measure' }
+			}
+		}
+		const pressure = ctx.sessionProjections.snapshot(session, ['contextPressure']).values.contextPressure
+		const tokens = pressure?.projectedTokens ?? pressure?.pressureTokens ?? pressure?.surfaceTokens
+		return { tokens: Number.isFinite(tokens) ? tokens : undefined, source: 'contextPressure' }
 	}
 
 	const maybeCompact = async (agent, signal) => {
@@ -70,22 +55,20 @@ export function apply(ctx, config) {
 		const session = agent.session
 		if (inFlight.has(session.id)) return
 
-		const total = cumulativeTokens(session)
-		const reached = bracketOf(total)
-		// 首次看到这个会话：把台阶基线对齐到「当前累计量」，已经跨过的历史里程碑
-		// 不再补压。baseTokens 默认 0，若直接以 0 为基线，一个累计已经 20M 的老
-		// 会话会把 376 级历史台阶当成待办，在每个 pre-step 补一级——实测每步压一
-		// 次、单次摘要约 35K token（见 README「已知缺陷」）。
-		if (!baselined.has(session.id)) {
-			baselined.add(session.id)
-			firedBracket.set(session.id, reached)
-			log(`session ${session.id}: baseline ${reached} at cumulative=${total}; next fire at ${baseTokens + (reached + 1) * stepTokens}`)
+		const { tokens, source } = contextLength(session)
+		if (tokens === undefined) return
+		// 回落到阈值以下 → 重新武装；只有「从阈值下方涨上来」的那一次才触发。
+		if (tokens < compactAtTokens) {
+			armed.set(session.id, true)
+			// 重新武装时清掉节流戳：上一次压缩过后又回落再涨上来，是一次新的跨越，
+			// 不该被「距离上次尝试不足 minIntervalMs」压掉。
+			lastAttempt.delete(session.id)
 			return
 		}
-		// 一次只推进一级：跨了很多级时先压最早那一级，避免一步之内连压多次。
-		const target = (firedBracket.get(session.id) ?? 0) + 1
-		if (reached < target) return
-		const boundary = baseTokens + target * stepTokens
+		if (armed.get(session.id) === false) return
+		const now = Date.now()
+		if (now - (lastAttempt.get(session.id) ?? 0) < minIntervalMs) return
+		lastAttempt.set(session.id, now)
 
 		inFlight.add(session.id)
 		try {
@@ -95,33 +78,32 @@ export function apply(ctx, config) {
 			const presets = ctx.get('agentPresets')
 			const engine = presets?.serviceFor(agent, 'compaction') ?? ctx.get('compaction')
 			if (engine === undefined || typeof engine.compactIfNeeded !== 'function') {
-				warn(`session ${session.id}: no compaction service mounted; skipping boundary ${boundary}`)
+				warn(`session ${session.id}: no compaction service mounted; skipping at context ${tokens}`)
 				return
 			}
-			logAttempt(session, total, boundary, target)
+			log(`session ${session.id}: context=${tokens} (${source}) >= ${compactAtTokens}; compacting`)
 			const result = await engine.compactIfNeeded(agent, 'context-overflow', signal)
 			if (result === null || result === undefined) {
-				// 台阶早于可压缩内容出现：此刻压缩没有可缩减的段落。记下这一级已经
-				// 试过，等累计量再涨一级（表面必然更大）后接着往前推进。
-				firedBracket.set(session.id, target)
-				log(`session ${session.id}: cumulative ${total} reached ${boundary}, nothing condensable yet`)
+				// 此刻没有可缩减的段落（表面太小或都在当前回合里）。保持武装，
+				// 但由 minIntervalMs 节流，等表面长大后重试。
+				log(`session ${session.id}: context ${tokens} reached ${compactAtTokens}, nothing condensable yet (retry after ${minIntervalMs}ms)`)
 			} else {
-				firedBracket.set(session.id, target)
+				armed.set(session.id, false)
 				const range = result.shadowedRange
-				log(`session ${session.id}: cumulative ${total} reached ${boundary} → condensed ${range === undefined ? '?' : `${range.start}-${range.end}`}`)
+				log(`session ${session.id}: context ${tokens} reached ${compactAtTokens} → condensed ${range === undefined ? '?' : `${range.start}-${range.end}`}`)
 			}
 		} catch (error) {
 			const message = error?.message ?? String(error)
 			if (signal !== undefined && signal.aborted) {
-				log(`session ${session.id}: compaction for boundary ${boundary} cancelled`)
+				log(`session ${session.id}: compaction at context ${tokens} cancelled`)
 			} else if (/not smaller than the shadowed/i.test(message)) {
 				// 引擎嫌摘要不比被遮蔽内容小（表面太小）。这不是错误，只是时机偏早：
-				// 跳过这一级，等下一级再试，避免每个 pre-step 都空转一次摘要调用。
-				firedBracket.set(session.id, target)
-				log(`session ${session.id}: boundary ${boundary} too early for the current surface (${message})`)
+				// 标记为已压、等上下文回落再重新武装，避免每个 pre-step 空转一次摘要调用。
+				armed.set(session.id, false)
+				log(`session ${session.id}: context ${tokens} too early for the current surface (${message})`)
 			} else {
-				// 真实失败（网络、摘要模型不可用等）：不记账，下个 pre-step 重试同一级。
-				warn(`session ${session.id}: compaction for boundary ${boundary} failed: ${message}`)
+				// 真实失败（网络、摘要模型不可用等）：保持武装，节流后重试。
+				warn(`session ${session.id}: compaction at context ${tokens} failed: ${message}`)
 			}
 		} finally {
 			inFlight.delete(session.id)
@@ -138,10 +120,10 @@ export function apply(ctx, config) {
 	})
 
 	ctx.effect(() => () => {
-		firedBracket.clear()
-		baselined.clear()
+		armed.clear()
+		lastAttempt.clear()
 		inFlight.clear()
 	})
 
-	log(`armed: base=${baseTokens}, step=${stepTokens} (cumulative provider usage, cache reads included)`)
+	log(`armed: compactAtTokens=${compactAtTokens}, minIntervalMs=${minIntervalMs} (current context length, cache reads included)`)
 }
