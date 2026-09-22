@@ -1,0 +1,10 @@
+# dsh bundle layer: mount the cumulative-token step compaction plugin.
+#
+# baseTokens / stepTokens are meant to be tuned in the profile patch layer, not
+# here: $DSH_HOME/profiles/<name>/cordis.patch.yml 命中该行时会替换整个 config。
+- insert:
+    - id: step-compact
+      name: 'dsh-step-compact'
+      config:
+        baseTokens: 0
+        stepTokens: 50000

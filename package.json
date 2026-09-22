@@ -1,0 +1,30 @@
+{
+  "name": "dsh-step-compact",
+  "version": "0.1.0",
+  "description": "按会话累计 token（含命中缓存的 token）每跨过 N 级台阶触发一次上下文压缩的 DSH 插件。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "compaction",
+    "context",
+    "token"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
