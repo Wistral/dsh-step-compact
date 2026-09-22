@@ -5,6 +5,10 @@
  * cacheWrite，含命中缓存的 token），每跨过 stepTokens 的整数倍各触发一次。
  * 例：stepTokens=50000 → 累计过 50K 触发一次，过 100K 再触发一次，依此类推。
  *
+ * 基线：插件第一次看到某个会话时，把当前累计量当作 0 级台阶，之后只对「新跨过的」
+ * 里程碑各压一次。装入之前已经跨过的历史台阶不补压——否则一个累计 20M 的老会话
+ * 会在每个 pre-step 补一级，等于每步压缩一次（实测故障，见 README「已知缺陷」）。
+ *
  * 与内置 compaction-basic 的区别：后者按「当前请求占模型窗口的比例」判据，本插件
  * 按「整个会话累计消耗」判据——压缩不会让累计量回落，所以台阶是单向的里程碑。
  *
@@ -27,6 +31,8 @@ export function apply(ctx, config) {
 
 	/** session.id → 已经触发过的最高台阶序号（0 = 尚未跨过 base+step）。 */
 	const firedBracket = new Map()
+	/** session.id → 已经对齐过基线，避免把装上之前的里程碑逐级补压。 */
+	const baselined = new Set()
 	/** session.id → 压缩进行中，避免 pre-step 重入。 */
 	const inFlight = new Set()
 
@@ -66,6 +72,16 @@ export function apply(ctx, config) {
 
 		const total = cumulativeTokens(session)
 		const reached = bracketOf(total)
+		// 首次看到这个会话：把台阶基线对齐到「当前累计量」，已经跨过的历史里程碑
+		// 不再补压。baseTokens 默认 0，若直接以 0 为基线，一个累计已经 20M 的老
+		// 会话会把 376 级历史台阶当成待办，在每个 pre-step 补一级——实测每步压一
+		// 次、单次摘要约 35K token（见 README「已知缺陷」）。
+		if (!baselined.has(session.id)) {
+			baselined.add(session.id)
+			firedBracket.set(session.id, reached)
+			log(`session ${session.id}: baseline ${reached} at cumulative=${total}; next fire at ${baseTokens + (reached + 1) * stepTokens}`)
+			return
+		}
 		// 一次只推进一级：跨了很多级时先压最早那一级，避免一步之内连压多次。
 		const target = (firedBracket.get(session.id) ?? 0) + 1
 		if (reached < target) return
@@ -123,6 +139,7 @@ export function apply(ctx, config) {
 
 	ctx.effect(() => () => {
 		firedBracket.clear()
+		baselined.clear()
 		inFlight.clear()
 	})
 
