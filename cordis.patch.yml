@@ -1,7 +1,25 @@
-# dsh bundle layer: mount the cumulative-token step compaction plugin.
+# This bundle layer declares the mount row; that is the ONLY declaration of
+# `id: step-compact` anywhere.
 #
-# baseTokens / stepTokens are meant to be tuned in the profile patch layer, not
-# here: $DSH_HOME/profiles/<name>/cordis.patch.yml 命中该行时会替换整个 config。
+# Why the row lives here and nowhere else (verified on dsh 0.1.5-rc.2):
+# the loader keys every entry by id (`EntryTree.update`, cordis-plugin-loader
+# lib/index.js:91) and refuses the whole profile when two layers contribute the
+# same id:
+#
+#   Error: dsh: plugin tree failed to load: failed to apply loader entry
+#   include (cordis:include): duplicate loader entry id: step-compact
+#   TypeError: duplicate loader entry id: step-compact
+#
+# `dsh --profile <p> --dump-config` does NOT catch this: it exits 0 and prints
+# both rows (composition only), while the real boot dies in EntryTree.update.
+# So declare the row exactly once. An `insert` here plus an id-targeted config
+# row in a later layer composes into two rows with one id and breaks the boot;
+# declaring the row in a later layer alone makes this layer warn
+# `patch: entry "step-compact" not found`.
+#
+# Tune stepTokens/baseTokens by editing this file (the row below) — do NOT add
+# a second declaration in $DSH_HOME/profiles/<name>/cordis.patch.yml or in
+# $DSH_HOME/cordis.patch.yml.
 - insert:
     - id: step-compact
       name: 'dsh-step-compact'

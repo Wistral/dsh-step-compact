@@ -19,19 +19,6 @@
 以 `compactIfNeeded(agent, 'context-overflow', ...)` 走一次「绕过常规阈值」的压缩。
 不想要内置触发时，可以另在 profile 补丁里把 `compaction-basic` 的 `auto` 设为 `false`。
 
-## 安装
-
-```powershell
-dsh plugin --profile web add link:D:/dsh-all/dsh-mng/dsh-step-compact
-```
-
-包内 `cordis.patch.yml` 以 `insert` 方式挂一行 `step-compact`，无需手改 profile。
-装完**重启 dsh web**（bundle 层变更不热加载），然后：
-
-```powershell
-dsh --profile web --dump-config   # 应能看到 - id: step-compact
-```
-
 ## 配置
 
 | 键 | 默认 | 含义 |
@@ -39,7 +26,18 @@ dsh --profile web --dump-config   # 应能看到 - id: step-compact
 | `stepTokens` | `50000` | 台阶宽度：累计用量每跨过该值的整数倍触发一次压缩 |
 | `baseTokens` | `0` | 台阶起点；`50000` 表示从 50K 之后才开始记第一级 |
 
-改配置写 profile 补丁层 `$DSH_HOME/profiles/web/cordis.patch.yml`：
+## 安装
+
+```powershell
+dsh plugin --profile web add link:D:/dsh-all/dsh-mng/dsh-step-compact
+```
+
+这一步只做两件事：把 `link:` 写进 `profiles/web/package.json` 的 `dependencies`，并把
+`dsh-step-compact` 追加进 `dsh.profile.bundles`。**挂载行由包内 `cordis.patch.yml` 的
+`insert` 声明，且只在那里声明一次。**
+
+调参写**任意一层**的 id 命中 config 覆盖即可，推荐 home 层
+`$DSH_HOME/cordis.patch.yml`（`patchReload: live`，改完即时生效）：
 
 ```yaml
 - id: step-compact
@@ -49,6 +47,40 @@ dsh --profile web --dump-config   # 应能看到 - id: step-compact
 ```
 
 注意 patch 语义是**命中行替换整个 config，不深合并**——两个键都要重述。
+
+### 千万别在第二层再 insert 同一个 id
+
+这是本插件第一版踩过的坑，代价是整个 profile 起不来：
+
+```
+Error: dsh: plugin tree failed to load: failed to apply loader entry include
+(cordis:include): duplicate loader entry id: step-compact
+TypeError: duplicate loader entry id: step-compact
+    at EntryGroup.update (cordis-plugin-loader/lib/index.js:91)
+```
+
+loader 按 id 建索引，两层各贡献一行 `step-compact` 就撞车。**而且
+`dsh --profile web --dump-config` 抓不到**：它只打印组合结果、退出码 0（甚至能看到
+两行同名 entry），真正的查重在 `EntryTree.update` 的 boot 阶段。
+
+| 层位声明 | 结果 |
+|---|---|
+| 包内 `insert` + 另一层 `insert` 同一 id | boot 失败：`duplicate loader entry id` |
+| 包内 `insert` + 另一层 id 命中 config 覆盖 | ✅ 单行，覆盖生效 |
+| 包内 `[]` + 另一层 `insert` | ✅ 单行，但包内那层会变成「什么都没声明」 |
+| 包内 `[]` + 另一层 id 命中 config 覆盖 | ❌ `patch: entry "step-compact" not found`（没有行可命中） |
+
+所以：**行只在包内声明一次，其它层只做 config 覆盖。**
+
+装完当前部署是「包内 insert + home 层 config 覆盖」，实测：
+
+```powershell
+dsh web --help                                  # 末行出现 [step-compact] armed: base=0, step=50000
+dsh --profile web --dump-config | Select-String step-compact   # 恰好一行，无 not found 警告
+```
+
+bundle 清单变更（新增/移除包）需要重启 `dsh web`；之后调 `stepTokens` 走
+`patchReload: live`，改文件即生效。
 
 ## 运行行为
 
