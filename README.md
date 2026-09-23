@@ -9,7 +9,10 @@
   下次再涨上来才再压。所以压完不会连着压，也不会把历史一次性全补掉。
 - **不是累计用量判据**。累计量只增不减，会把「每花掉 N token 压一次」变成硬配额；
   上下文长度会随压缩回落，天然自限。早期版本用累计量，已在真实会话上出过事故，
-  见 [已修复的缺陷](#已修复的缺陷累计用量版本在每个-pre-step-补压历史台阶)。
+  见 [已修复的缺陷](#已修复的缺陷累计用量版本在每个回合补压历史台阶)。
+- 挂在 `agent/turn-stopping`（**回合结束**）而不是 `agent/pre-step`，为的是不把用户
+  输入的「上屏」卡在一次摘要调用后面，见
+  [为什么挂在回合结束](#为什么挂在回合结束而不是-agentpre-step)。
 
 ## 与内置 compaction-basic 的关系
 
@@ -28,7 +31,7 @@
 | 键 | 默认 | 含义 |
 |---|---|---|
 | `compactAtTokens` | `100000` | 上下文长度达到该值触发一次压缩 |
-| `minIntervalMs` | `60000` | 同一会话两次**尝试**之间的最小间隔，防「表面还压不动」时每个 pre-step 空转 |
+| `minIntervalMs` | `60000` | 同一会话两次**尝试**之间的最小间隔，防「表面还压不动」时每个回合结束都空转 |
 
 ## 安装
 
@@ -83,12 +86,40 @@ dsh web --help                                  # 末行出现 [step-compact] ar
 dsh --profile web --dump-config | Select-String step-compact   # 恰好一行，无 not found 警告
 ```
 
-bundle 清单变更（新增/移除包、改包内 `index.js`）需要重启 `dsh web`；之后调
+bundle 清单变更（新增/移除包、改包内 `index.js`、改挂载点）需要重启 `dsh web`；之后调
 `compactAtTokens` 走 `patchReload: live`，改文件即生效。
+
+## 为什么挂在回合结束而不是 agent/pre-step
+
+用户提交一条消息后，核心循环（`@deepseek-ai/dsh-agent-loop`）的顺序是：
+
+1. `inbox.claim()` —— 消息被认领，Web 队列条消失；
+2. `agent/pre-step` 瀑布 —— 插件的钩子在这里；
+3. `step()` 里的 `session.append('user/message')` —— 消息**这时才**成为表面节点、才在
+   对话里显示出来；
+4. `buildRequest()` → `llm.stream()`。
+
+钩子挂在第 2 步，就等于把「消息上屏」卡在整次摘要调用之后：队列条在第 1 步就消失了，
+气泡要等第 3 步才出现，中间那几十秒界面看起来像没收到输入。
+
+而第 3 步和第 4 步之间没有任何钩子（`agent/request` 瀑布在第 3 步**之前**就发了，请求体
+也在第 4 步之前就冻结），所以插件无法把「上屏」提前——只能把压缩挪到上屏之后。
+
+因此改挂 `agent/turn-stopping`（`step/end` 之后、`turn/end` 之前，回答已经上屏）：
+
+- **显示路径完全回到上游行为**：空闲时提交立刻上屏，没有任何延迟；
+- **「先压缩再处理输入」反而更强**：压缩在本回合就已完成，下一条输入到达时上下文已经是
+  压缩后的，输入处理路径上不再有任何额外等待；
+- 每个回合结束都会触发一次，重试能力不变，仍受 `minIntervalMs` 节流。
+
+代价：**越过阈值的那一轮请求仍以压缩前的上下文发出**，压缩发生在该轮结束之后（阈值本来
+就是「下一次请求的规模」的近似，实践中差一轮没有影响）。另外从回答结束到回合真正 `turn/end`
+之间会有一次摘要调用的时间，这段时间 agent 仍是 running，此时提交的新消息按上游语义进队列
+条（与「agent 正在跑」的表现一致）。
 
 ## 运行行为
 
-在 `agent/pre-step`（每次请求派生前）检查一次：
+在 `agent/turn-stopping`（每个回合结束、回答已经上屏之后）检查一次：
 
 1. `tokens = ctx.tokenMeter.measure(session).totalTokens`（缺 tokenMeter 时退回
    `contextPressure.projectedTokens / pressureTokens / surfaceTokens`）。
@@ -103,17 +134,17 @@ bundle 清单变更（新增/移除包、改包内 `index.js`）需要重启 `ds
      - 成功 → **解除武装**，记下该会话已压，等回落；日志 `context=… reached … → condensed start-end`；
      - 返回 `null`（此刻没有可缩减的段落）→ 保持武装，受 `minIntervalMs` 节流后重试；
      - 抛 `summary is not smaller than the shadowed content` → 视为「表面还太小」，
-       **解除武装**，等回落再重新武装，避免每个 pre-step 空转一次注定失败的摘要调用；
+       **解除武装**，等回落再重新武装，避免每个回合结束空转一次注定失败的摘要调用；
      - 其它异常（网络、摘要模型不可用…）→ 保持武装，节流后重试。
 
 日志前缀 `[step-compact]`，用 `dsh web` 的终端观察。
 
-## 已修复的缺陷：累计用量版本在每个 pre-step 补压历史台阶
+## 已修复的缺陷：累计用量版本在每个回合补压历史台阶
 
 第一版（commit `c8f10ac`）的判据是**累计用量**每跨过 `stepTokens`(=50000) 的整数倍触发，
 且 `baseTokens` 默认 0。把它装到本工作区那个累计已经 18.8M token 的长会话上时：
 
-- `reached = floor(18.8M / 50000) = 376`，而 `target` 从 1 起步、每个 pre-step 只加 1；
+- `reached = floor(18.8M / 50000) = 376`，而 `target` 从 1 起步、每个回合只加 1；
 - 于是 `reached >= target` 在**每一个** pre-step 都成立 → 每步都压一次；
 - 每次成功压缩都真的发起一次摘要 LLM 调用（约 35K token）并把摘要注入表面。
 
@@ -137,7 +168,7 @@ bundle 清单变更（新增/移除包、改包内 `index.js`）需要重启 `ds
 - **表面太小压不动**：会话刚开始时，固定 envelope（系统提示 + 工具 schema + skill）就值
   好几 K token，而可压缩的对话表面还很小，压缩引擎会以
   `summary is not smaller than the shadowed content` 拒绝。本插件此时解除武装、等上下文
-  回落再重新武装；配合 `minIntervalMs` 不会退化成每个 pre-step 一次失败调用。
+  回落再重新武装；配合 `minIntervalMs` 不会退化成每个回合结束一次失败调用。
 - **阈值比较的是瞬时长度**：上下文在阈值附近来回时，理论上可能连续跨越两次（压完没降下去
   就再压）。实际不会——压缩成功必然让长度掉一大截，正好触发「回落重新武装」分支。
 - **状态不跨进程重启**：`armed`/节流戳记在内存（按 `session.id`）。重启后按当前的上下文
@@ -152,7 +183,7 @@ bundle 清单变更（新增/移除包、改包内 `index.js`）需要重启 `ds
 
 ```
 node .tmp-mock.mjs                          # 上下文 40K 起、每步 +10K、压缩后降到 30%
-                                            # → 16 个 pre-step 里跨越两次，恰好 2 次压缩调用
+                                            # → 16 个回合结束里跨越两次，恰好 2 次压缩调用
 node .tmp-mock.mjs --null-engine            # 引擎一直返回 null（压不动）
                                             # → 默认 minIntervalMs=60000 节流，整轮只尝试 1 次
 ```
