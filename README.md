@@ -10,9 +10,12 @@
 - **不是累计用量判据**。累计量只增不减，会把「每花掉 N token 压一次」变成硬配额；
   上下文长度会随压缩回落，天然自限。早期版本用累计量，已在真实会话上出过事故，
   见 [已修复的缺陷](#已修复的缺陷累计用量版本在每个回合补压历史台阶)。
-- 挂在 `agent/turn-stopping`（**回合结束**）而不是 `agent/pre-step`，为的是不把用户
-  输入的「上屏」卡在一次摘要调用后面，见
-  [为什么挂在回合结束](#为什么挂在回合结束而不是-agentpre-step)。
+- **步级 + 回合级两个挂载点**：`agent/pre-step`（延续步）是主力，`agent/turn-stopping`
+  （回合结束）兜底。只挂回合结束的话，长回合会话会在一整个回合里任由上下文涨到几倍阈值，
+  见 [挂载点](#挂载点步级--回合级兜底)。
+- **自己选压缩区间**，保留 `retainTokens` 的尾部原文、且不切断工具调用对。把选择权交给引擎
+  意味着只留最后一个表面节点，agent 刚读过的东西全被换成摘要，实战表现是同一批文件被反复
+  重读，见 [为什么不用引擎自己的区间](#为什么不用引擎自己的区间)。
 
 ## 与内置 compaction-basic 的关系
 
@@ -22,16 +25,29 @@
 门槛换成**绝对值**：本机 `contextWindow` 是 1 000 000，内置要到 800 000 才动手，
 本插件可以设在 100 000。
 
-两者互不干扰：内置仍是兜底；本插件只在自己那次跨越时以
-`compactIfNeeded(agent, 'context-overflow', ...)` 走一次「绕过常规阈值」的压缩。
-不想要内置触发时，可以另在 profile 补丁里把 `compaction-basic` 的 `auto` 设为 `false`。
+两者互不干扰：内置仍是兜底（本机要到 800K 才动手）。本插件在自己那次跨越时**自选区间**调
+`engine.compactRegion(start, end, agent, signal)`；算不出区间、或引擎以「区间不合法 / 摘要压
+不小」拒绝时，退回 `compactIfNeeded(agent, 'context-overflow', ...)` —— 那正是引擎自己的
+`retainTokens=0` 选择（只留最后一个表面节点）。
+
+内置的 `auto` 挂在 `agent/pre-step`，本插件也挂那里，两者串联执行；内置的阈值远高于本插件，
+所以通常只有本插件动手。不想要内置触发时，可以另在 profile 补丁里把 `compaction-basic` 的
+`auto` 设为 `false`。
 
 ## 配置
 
 | 键 | 默认 | 含义 |
 |---|---|---|
 | `compactAtTokens` | `100000` | 上下文长度达到该值触发一次压缩 |
-| `minIntervalMs` | `60000` | 同一会话两次**尝试**之间的最小间隔，防「表面还压不动」时每个回合结束都空转 |
+| `retainTokens` | `40000` | 压缩后**原样保留**的尾部 token 数（从表面末尾往前累加） |
+| `minIntervalMs` | `60000` | 同一会话两次**尝试**之间的最小间隔，防「表面还压不动」时空转 |
+
+`retainTokens` 必须不超过 `compactAtTokens` 的一半，否则压完仍在阈值之上、会话会永久停在
+「已压过」状态不再压缩（装载时直接报错，不会静默）。压完的表面 ≈ system envelope + 摘要 +
+保留尾巴，本机 envelope 约 21K，所以 `100000 / 40000` 压完大约落在 65K。
+
+取值权衡：`compactAtTokens - retainTokens` 决定一个压缩周期能涨多少，从而决定压缩频次。
+默认值在本机约每 55K 增长压一次；`retainTokens` 调大 → 保留的原文更多、重读更少，但压得更勤。
 
 ## 安装
 
@@ -89,37 +105,62 @@ dsh --profile web --dump-config | Select-String step-compact   # 恰好一行，
 bundle 清单变更（新增/移除包、改包内 `index.js`、改挂载点）需要重启 `dsh web`；之后调
 `compactAtTokens` 走 `patchReload: live`，改文件即生效。
 
-## 为什么挂在回合结束而不是 agent/pre-step
+## 挂载点：步级 + 回合级兜底
 
-用户提交一条消息后，核心循环（`@deepseek-ai/dsh-agent-loop`）的顺序是：
+0.3.0 起挂两处：
+
+| 挂载点 | 触发时机 | 作用 |
+|---|---|---|
+| `agent/pre-step` | 每一步开始前（**这一步没有新的入站消息**时） | 主力：回合内的上下文增长全靠它拦住 |
+| `agent/turn-stopping` | 回合结束、回答已上屏后 | 兜底：本回合最后一步之后才越线的情况 |
+
+**为什么必须有步级。** 0.2.0 只挂回合结束，前提是「一个回合没几步」——短回合会话成立，长回合
+会话不成立。实测某工作区的 lead 会话：6,108 步 / 241 回合，单个回合能连跑 388 次工具调用，
+上下文在**一个回合内**就从 20K 涨到 600K+；回合结束才检查，等于整轮请求都按压缩前的规模发
+出去。那批会话平均每步上下文 301K、p50 320K、峰值 678K，而 6,108 步里只压了 14 次。
+
+**为什么有入站消息的步要跳过。** 用户提交一条消息后，核心循环
+（`@deepseek-ai/dsh-agent-loop`）的顺序是：
 
 1. `inbox.claim()` —— 消息被认领，Web 队列条消失；
-2. `agent/pre-step` 瀑布 —— 插件的钩子在这里；
+2. `agent/pre-step` 瀑布 —— 插件在这里；
 3. `step()` 里的 `session.append('user/message')` —— 消息**这时才**成为表面节点、才在
    对话里显示出来；
 4. `buildRequest()` → `llm.stream()`。
 
-钩子挂在第 2 步，就等于把「消息上屏」卡在整次摘要调用之后：队列条在第 1 步就消失了，
-气泡要等第 3 步才出现，中间那几十秒界面看起来像没收到输入。
+在第 2 步压缩，就等于把「消息上屏」卡在整次摘要调用之后：队列条已经消失，气泡要等摘要跑完
+才出现，中间那几十秒界面看起来像没收到输入。第 3 步和第 4 步之间没有任何钩子（`agent/request`
+瀑布在第 3 步**之前**就发了），插件无法把上屏提前。
 
-而第 3 步和第 4 步之间没有任何钩子（`agent/request` 瀑布在第 3 步**之前**就发了，请求体
-也在第 4 步之前就冻结），所以插件无法把「上屏」提前——只能把压缩挪到上屏之后。
+而「延续步」（模型刚交了工具调用、正在回传结果）没有这个顾虑：没有待上屏的气泡，而且它恰恰
+是上下文增长最快的地方——每一步都可能是几十 KB 的工具结果。所以规则是
+`messages.length === 0` 才检查。
 
-因此改挂 `agent/turn-stopping`（`step/end` 之后、`turn/end` 之前，回答已经上屏）：
+代价：用户提交那一刻若刚好越线，那一轮请求仍按压缩前的规模发出，压缩发生在下一步。阈值本来
+就是「下一次请求的规模」的近似，差一步没有影响；从回答结束到 `turn/end` 之间 agent 仍是
+running，此时提交的新消息按上游语义进队列条（与「agent 正在跑」的表现一致）。
 
-- **显示路径完全回到上游行为**：空闲时提交立刻上屏，没有任何延迟；
-- **「先压缩再处理输入」反而更强**：压缩在本回合就已完成，下一条输入到达时上下文已经是
-  压缩后的，输入处理路径上不再有任何额外等待；
-- 每个回合结束都会触发一次，重试能力不变，仍受 `minIntervalMs` 节流。
+## 为什么不用引擎自己的区间
 
-代价：**越过阈值的那一轮请求仍以压缩前的上下文发出**，压缩发生在该轮结束之后（阈值本来
-就是「下一次请求的规模」的近似，实践中差一轮没有影响）。另外从回答结束到回合真正 `turn/end`
-之间会有一次摘要调用的时间，这段时间 agent 仍是 running，此时提交的新消息按上游语义进队列
-条（与「agent 正在跑」的表现一致）。
+`compactIfNeeded(agent, 'context-overflow', signal)` 内部按
+`selectCompactableRange(session, measurement, 0)` 选区间。`retainTokens=0` 的含义是
+**只保留最后一个表面节点**，压缩后表面只剩 system + 摘要 + 一个节点（本机约 24K）。
+
+回合结束压缩时那是既有行为、也还说得过去；挪到步级以后就不行了——agent 每涨 100K 就忘掉自己
+刚读过的文件和刚跑出来的结果，表现为同一批文件被反复重读（实测 12 个 lead 会话里
+`script_runtime.cpp` 被读 253 次，212 KB 的《游戏王OCG完全规则书2020》被整读 240 次）。
+所以本插件自己算区间：
+
+1. `ctx.tokenMeter.measure(session).nodes` 与 `session.surface.nodes` 必须等长同序，不等就退回引擎；
+2. system 头（表面节点 0）永不进区间，与引擎同一约定；
+3. 从尾部往前累加，保留够 `retainTokens` 为止；
+4. 剪切点若落在 `tool/result` 上就往前退，保证不切断 assistant 工具调用与它的结果；
+5. 交给 `engine.compactRegion(start, end, agent, signal)`——引擎仍会自己做配对与表面稳定性
+   校验，拒绝时退回第 1 段那条路径。
 
 ## 运行行为
 
-在 `agent/turn-stopping`（每个回合结束、回答已经上屏之后）检查一次：
+两处钩子都只是「到点了就调一次 `maybeCompact`」，判断逻辑完全相同：
 
 1. `tokens = ctx.tokenMeter.measure(session).totalTokens`（缺 tokenMeter 时退回
    `contextPressure.projectedTokens / pressureTokens / surfaceTokens`）。
@@ -128,16 +169,16 @@ bundle 清单变更（新增/移除包、改包内 `index.js`、改挂载点）�
 3. `tokens >= compactAtTokens`：
    - 未武装（上次压过还没回落）→ 返回，不动手；
    - 距上次尝试不足 `minIntervalMs` → 返回（只节流「压不动」的空转）；
-   - 否则取引擎 `ctx.get('agentPresets').serviceFor(agent, 'compaction')`，
-     web 之外（headless 没有 agentPresets）回退 `ctx.get('compaction')`，调
-     `compactIfNeeded(agent, 'context-overflow', signal)`：
-     - 成功 → **解除武装**，记下该会话已压，等回落；日志 `context=… reached … → condensed start-end`；
-     - 返回 `null`（此刻没有可缩减的段落）→ 保持武装，受 `minIntervalMs` 节流后重试；
+   - 否则自选区间（见上一节）调 `compactRegion`，失败则退 `compactIfNeeded`：
+     - 成功 → **解除武装**，等回落；日志
+       `[pre-step] context=… reached … → condensed start-end`；
+     - 返回 `null`（区间为空：表面全在保留尾巴里）→ 保持武装，节流后重试；
      - 抛 `summary is not smaller than the shadowed content` → 视为「表面还太小」，
-       **解除武装**，等回落再重新武装，避免每个回合结束空转一次注定失败的摘要调用；
+       **解除武装**，等回落再重新武装，避免每步空转一次注定失败的摘要调用；
      - 其它异常（网络、摘要模型不可用…）→ 保持武装，节流后重试。
 
-日志前缀 `[step-compact]`，用 `dsh web` 的终端观察。
+日志前缀 `[step-compact]`，方括号里是触发它的钩子（`pre-step` / `turn-stopping`），用
+`dsh web` 的终端观察——调参时先看这两者的比例，判断是不是真的在回合内拦住了。
 
 ## 已修复的缺陷：累计用量版本在每个回合补压历史台阶
 
@@ -166,9 +207,17 @@ bundle 清单变更（新增/移除包、改包内 `index.js`、改挂载点）�
 ## 已知限制
 
 - **表面太小压不动**：会话刚开始时，固定 envelope（系统提示 + 工具 schema + skill）就值
-  好几 K token，而可压缩的对话表面还很小，压缩引擎会以
-  `summary is not smaller than the shadowed content` 拒绝。本插件此时解除武装、等上下文
-  回落再重新武装；配合 `minIntervalMs` 不会退化成每个回合结束一次失败调用。
+  好几 K token，而可压缩的对话表面还很小；摘要本身还有约 600–700 token 的固定框架开销，
+  所以引擎会以 `summary is not smaller than the shadowed content` 拒绝。本插件此时解除武装、
+  等上下文回落再重新武装；配合 `minIntervalMs` 不会退化成每步一次失败调用（步级检查会让
+  这个分支的命中次数变多，日志里能直接看到）。
+- **保留尾巴有下界**：剪切点不能落在工具结果上，所以「assistant 工具调用 + 它的结果」这个对
+  永远不会被拆开。若此刻可压内容只有这一个对，`selectCompactRange` 返回 `null`、本步不压。
+- **依赖两个内部形状**：`session.surface.nodes` 与 `ctx.tokenMeter.measure(session).nodes`
+  必须等长同序。两者不一致（上游改了表面折叠逻辑）时自选区间返回 `undefined`，插件自动退回
+  引擎自己的选择，只是丢掉「保留尾巴」这个好处，不会崩。
+- **压缩会作废 prompt 前缀缓存**：表面被 checkpoint 替换后，之前的 prefix cache 不再命中，
+  每次压缩都要重建一次。所以 `retainTokens` 不要为了「少重读」调到很小——压得越勤，重建越多。
 - **阈值比较的是瞬时长度**：上下文在阈值附近来回时，理论上可能连续跨越两次（压完没降下去
   就再压）。实际不会——压缩成功必然让长度掉一大截，正好触发「回落重新武装」分支。
 - **状态不跨进程重启**：`armed`/节流戳记在内存（按 `session.id`）。重启后按当前的上下文
@@ -179,28 +228,55 @@ bundle 清单变更（新增/移除包、改包内 `index.js`、改挂载点）�
 
 ## 验证
 
-### 逻辑回归（假 ctx，不用起进程）
+### 逻辑回归（假 ctx + 假引擎，不起进程）
 
 ```
-node .tmp-mock.mjs                          # 上下文 40K 起、每步 +10K、压缩后降到 30%
-                                            # → 16 个回合结束里跨越两次，恰好 2 次压缩调用
-node .tmp-mock.mjs --null-engine            # 引擎一直返回 null（压不动）
-                                            # → 默认 minIntervalMs=60000 节流，整轮只尝试 1 次
+node test/mock.mjs
 ```
+
+15 条断言，覆盖：system 头不进区间、保留尾巴按 token 累加、剪切点不切工具对、退无可退给
+`null`、计价表不一致给 `undefined`、有入站消息的步不压、延续步越线即压、压完不连压、
+`compactRegion` 被拒后退回 `compactIfNeeded`、`retainTokens` 超阈值一半时报错。
 
 ### 真实会话冒烟（隔离 `$DSH_HOME`）
 
-`dsh-step-compact-smoke.ps1` 在隔离 `$DSH_HOME` 里跑真实会话（不碰正式 profile）：
+不要拿正式 profile 试。隔离一份 home，只借正式安装的包（`link:`），跑 `headless`：
 
-```powershell
-powershell -File .\dsh-step-compact-smoke.ps1 -CompactAtTokens 30000
+```bash
+H=/tmp/sc-home
+rm -rf "$H"; mkdir -p "$H/profiles/headless/node_modules"
+cp "$DSH_HOME/.credentials.yaml" "$H/.credentials.yaml"     # 或直接给 DEEPSEEK_API_KEY
+ln -s /path/to/dsh-step-compact "$H/profiles/headless/node_modules/dsh-step-compact"
+cat > "$H/profiles/headless/package.json" <<'JSON'
+{ "name": "dsh-profile-headless", "private": true,
+  "dependencies": { "dsh-step-compact": "link:/path/to/dsh-step-compact" },
+  "dsh": { "profile": { "bundles": [ "@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless", "dsh-step-compact" ] } } }
+JSON
+# 只做 config 覆盖，挂载行由包内 cordis.patch.yml 的 insert 声明（两层都 insert 会 boot 失败）
+cat > "$H/profiles/headless/cordis.patch.yml" <<'YML'
+- id: step-compact
+  config: { compactAtTokens: 5000, retainTokens: 200, minIntervalMs: 0 }
+- id: permission
+  name: "@deepseek-ai/dsh-permission-presets"
+  config:
+    presets:
+      danger-full-access: { sandbox: danger-full-access, approval: never }
+    defaultPreset: danger-full-access
+YML
+DSH_HOME="$H" dsh --profile headless --dump-config | grep -A3 step-compact   # 恰好一行，无 not found
+DSH_HOME="$H" dsh --profile headless "跑几条 bash 命令并贴回输出"
 ```
 
-隔离目录：`D:\dsh-all\dsh-mng\.tmp-step-compact-smoke`（`node_modules` 用 junction 借用正式
-profile，`cordis.patch.yml` 只挂本插件）。
+阈值压到 5K 是为了在几十步内触发，看日志里的行为而不是看压缩效果：
 
-隔离环境用 `--profile headless`（无 `agentPresets`）验证，因此走的是 host 平面的
-`ctx.compaction` 回退路径；web profile 走 preset 作用域路径，两条都在代码里。
+- `armed at agent/pre-step (per-step) + agent/turn-stopping (fallback)` —— 装载成功、配置生效；
+- `[pre-step] context=… >= …; compacting` —— 步级钩子在**回合内**真的在跑；
+- `bounded range a-b rejected (…); falling back` —— 自选区间进了引擎、被拒时有回退；
+- `[pre-step] context … → condensed a-b` —— 用**自己选的**区间压成功（`a` 是区间起点，
+  与引擎 `retainTokens=0` 时的选择不同）。
+
+`headless` 没有 `agentPresets`，走的是 host 平面 `ctx.compaction` 回退路径；web profile 走
+preset 作用域路径，两条都在代码里。
 
 ## 卸载
 

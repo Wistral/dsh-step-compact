@@ -1,7 +1,7 @@
 {
   "name": "dsh-step-compact",
-  "version": "0.2.0",
-  "description": "上下文长度达到阈值（含命中缓存的输入 token）就触发一次上下文压缩的 DSH 插件；挂在回合结束，不阻塞用户输入上屏。",
+  "version": "0.3.0",
+  "description": "上下文长度达到阈值（含命中缓存的输入 token）就触发一次上下文压缩的 DSH 插件；步级（agent/pre-step）为主、回合结束兜底，自选压缩区间并保留尾部原文。",
   "type": "module",
   "main": "index.js",
   "exports": {

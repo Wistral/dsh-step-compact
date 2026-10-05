@@ -17,12 +17,16 @@
 # declaring the row in a later layer alone makes this layer warn
 # `patch: entry "step-compact" not found`.
 #
-# Tune compactAtTokens/minIntervalMs by editing this file (the row below), or by
-# an id-targeted config row in $DSH_HOME/cordis.patch.yml — do NOT add a second
-# declaration of the row in $DSH_HOME/profiles/<name>/cordis.patch.yml.
+# Tune compactAtTokens/retainTokens/minIntervalMs by editing this file (the row
+# below), or by an id-targeted config row in $DSH_HOME/cordis.patch.yml — do NOT
+# add a second declaration of the row in $DSH_HOME/profiles/<name>/cordis.patch.yml.
+#
+# A config patch REPLACES the whole block (no deep merge), so an override layer
+# must restate every key it wants to keep.
 - insert:
     - id: step-compact
       name: 'dsh-step-compact'
       config:
         compactAtTokens: 100000
+        retainTokens: 40000
         minIntervalMs: 60000
