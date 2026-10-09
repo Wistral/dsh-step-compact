@@ -47,9 +47,33 @@ const check = (name, ok, detail = '') => {
 }
 
 // ── 2. 钩子行为：假 ctx + 假引擎 ────────────────────────────────────────────
-function makeWorld({ compactAtTokens = 100000, retainTokens = 40000, minIntervalMs = 0, engineReturns = () => ({ shadowedRange: { start: 2, end: 9 } }) } = {}) {
+
+/** 模拟 loader 传进来的 `.volatile()` 字段：cosmokit 的 { get, [write] } 引用对象。 */
+const WRITE = Symbol.for('cosmokit.volatile.write')
+const volatileRef = (value) => {
+	let current = value
+	return { get: () => current, [WRITE]: (next) => { current = next } }
+}
+
+/** 收集日志的假 ctx（有 logger 时插件应走 ctx.logger，而不是 console）。 */
+function makeCtx({ handlers, calls, logs, warns, meter, engine, projections }) {
+	return {
+		get: (name) => (name === 'tokenMeter' ? meter : name === 'agentPresets' ? { serviceFor: () => engine } : undefined),
+		on: (event, handler) => handlers.set(event, handler),
+		effect: () => {},
+		logger: {
+			info: (...args) => logs.push(args.join(' ')),
+			warn: (...args) => warns.push(args.join(' ')),
+		},
+		sessionProjections: projections ?? { snapshot: () => ({ values: {} }) },
+	}
+}
+
+function makeWorld({ compactAtTokens = 100000, retainTokens = 40000, minIntervalMs = 0, engineReturns = () => ({ shadowedRange: { start: 2, end: 9 } }), ...config } = {}) {
 	const handlers = new Map()
 	const calls = []
+	const logs = []
+	const warns = []
 	const surface = { nodes: [], seq: 0 }
 	const types = new Map()
 	const tokensOf = new Map()
@@ -81,22 +105,17 @@ function makeWorld({ compactAtTokens = 100000, retainTokens = 40000, minInterval
 			surface.nodes = [surface.nodes[0], surface.nodes[surface.nodes.length - 1]]
 			return engineReturns()
 		},
-		compactIfNeeded: async () => {
-			calls.push({ kind: 'fallback' })
+		compactIfNeeded: async (agent, trigger) => {
+			calls.push({ kind: 'fallback', trigger })
 			return engineReturns()
 		},
 	}
-	const ctx = {
-		get: (name) => (name === 'tokenMeter' ? meter : name === 'agentPresets' ? { serviceFor: () => engine } : undefined),
-		on: (event, handler) => handlers.set(event, handler),
-		effect: () => {},
-		sessionProjections: { snapshot: () => ({ values: {} }) },
-	}
-	apply(ctx, { compactAtTokens, retainTokens, minIntervalMs })
+	const ctx = makeCtx({ handlers, calls, logs, warns, meter, engine })
+	apply(ctx, { compactAtTokens, retainTokens, minIntervalMs, ...config })
 	const agent = { session }
 	// 上下文只由“新节点”增长，压缩后 surface 被裁剪
 	const grow = (n) => push('tool/result', n)
-	return { handlers, calls, push, grow, agent, session, meter, ctx, shrinkTo: () => shrinkTo }
+	return { handlers, calls, logs, warns, push, grow, agent, session, meter, ctx, shrinkTo: () => shrinkTo }
 }
 
 {
@@ -124,6 +143,8 @@ function makeWorld({ compactAtTokens = 100000, retainTokens = 40000, minInterval
 {
 	const handlers = new Map()
 	const calls = []
+	const logs = []
+	const warns = []
 	const surface = { nodes: [1, 2, 3, 4], replaceGeneration: 0 }
 	const types = new Map([[1, 'system/message'], [2, 'user/message'], [3, 'user/message'], [4, 'user/message']])
 	const tok = new Map([[1, 20000], [2, 30000], [3, 30000], [4, 30000]])
@@ -139,16 +160,28 @@ function makeWorld({ compactAtTokens = 100000, retainTokens = 40000, minInterval
 			return { shadowedRange: { start: 2, end: 2 } }
 		},
 	}
-	apply({ get: (n) => (n === 'tokenMeter' ? meter : { serviceFor: () => engine }), on: (e, h) => handlers.set(e, h), effect: () => {}, sessionProjections: { snapshot: () => ({ values: {} }) } }, { compactAtTokens: 100000, retainTokens: 40000, minIntervalMs: 0 })
+	apply(makeCtx({ handlers, calls, logs, warns, meter, engine }), { compactAtTokens: 100000, retainTokens: 40000, minIntervalMs: 0 })
 	await handlers.get('agent/pre-step')({ agent: { session }, messages: [], signal: undefined }, () => Promise.resolve())
 	check('自选区间被拒 → 退回引擎选择', calls.join(',') === 'bounded,fallback', calls.join(','))
+	check('回退时告警带上被拒区间', warns.some((l) => l.includes('rejected')), JSON.stringify(warns))
+
+	// 引擎两条路都说「摘要压不小」= 时机偏早，不是错误：只记 info、不告警，并等上下文回落重新武装。
+	// 只在回退调用也抛时才会走到这个分支，所以这里用没有 compactRegion 的引擎。
+	const handlers2 = new Map()
+	const warns2 = []
+	const logs2 = []
+	const engine2 = { compactIfNeeded: async () => { throw new Error('summary is not smaller than the shadowed content') } }
+	apply(makeCtx({ handlers: handlers2, calls: [], logs: logs2, warns: warns2, meter, engine: engine2 }), { compactAtTokens: 100000, retainTokens: 40000, minIntervalMs: 0 })
+	await handlers2.get('agent/pre-step')({ agent: { session: { ...session, id: 's2b' } }, messages: [], signal: undefined }, () => Promise.resolve())
+	check('「摘要压不小」按时机偏早处理（不告警）', warns2.length === 0 && logs2.some((l) => l.includes('too early')), JSON.stringify({ warns: warns2, logs: logs2 }))
 }
 
 // ── 4. 配置校验 ────────────────────────────────────────────────────────────
 {
+	const bare = () => ({ get: () => undefined, on: () => {}, effect: () => {}, sessionProjections: { snapshot: () => ({ values: {} }) } })
 	const bad = (cfg) => {
 		try {
-			apply({ get: () => undefined, on: () => {}, effect: () => {}, sessionProjections: { snapshot: () => ({ values: {} }) } }, cfg)
+			apply(bare(), cfg)
 			return false
 		} catch {
 			return true
@@ -156,6 +189,127 @@ function makeWorld({ compactAtTokens = 100000, retainTokens = 40000, minInterval
 	}
 	check('retainTokens > compactAtTokens/2 被拒', bad({ compactAtTokens: 100000, retainTokens: 60000 }))
 	check('retainTokens=0 允许', !bad({ compactAtTokens: 100000, retainTokens: 0 }))
+	check('非法 trigger 被拒', bad({ trigger: 'whenever' }))
+	check('非法 logLevel 被拒', bad({ logLevel: 'debug' }))
+	check('非法 tooEarlyPattern 被拒', bad({ tooEarlyPattern: '(' }))
+	check('tooEarlyPattern 留空 = 关闭特判，允许', !bad({ tooEarlyPattern: '' }))
+}
+
+// ── 5. 新参数与热改 ────────────────────────────────────────────────────────
+{
+	// 钩子可以单独关闭
+	const handlers = new Map()
+	const off = makeCtx({ handlers, calls: [], logs: [], warns: [] })
+	apply(off, { hookPreStep: false, hookTurnStopping: false })
+	check('两个钩子都能关（关完不挂钩子）', handlers.size === 0, [...handlers.keys()].join(','))
+
+	const onlyTurn = new Map()
+	apply(makeCtx({ handlers: onlyTurn, calls: [], logs: [], warns: [] }), { hookPreStep: false })
+	check('只留回合级兜底', [...onlyTurn.keys()].join(',') === 'agent/turn-stopping', [...onlyTurn.keys()].join(','))
+}
+
+{
+	// skipInboundSteps=false：越线当步就压（代价是消息上屏要等摘要）
+	const w = makeWorld({ skipInboundSteps: false })
+	w.push('system/message', 20000)
+	for (let i = 0; i < 4; i += 1) w.push('user/message', 25000)
+	await w.handlers.get('agent/pre-step')({ agent: w.agent, messages: [{ role: 'user' }], signal: undefined }, () => Promise.resolve())
+	check('skipInboundSteps=false 时有入站消息也压', w.calls.length === 1, JSON.stringify(w.calls))
+}
+
+{
+	// trigger 可配：自选区间被拒后回退用的 trigger 跟着变
+	const handlers = new Map()
+	const calls = []
+	const logs = []
+	const warns = []
+	const surface = { nodes: [1, 2, 3, 4], replaceGeneration: 0 }
+	const types = new Map([[1, 'system/message'], [2, 'user/message'], [3, 'user/message'], [4, 'user/message']])
+	const tok = new Map([[1, 20000], [2, 30000], [3, 30000], [4, 30000]])
+	const session = { id: 's3', surface, eventAt: (seq) => ({ type: types.get(seq) }) }
+	const meter = { measure: () => ({ totalTokens: 110000, nodes: surface.nodes.map((seq) => ({ seq, tokens: tok.get(seq) })) }) }
+	const seen = []
+	const engine = {
+		compactRegion: async () => {
+			throw new Error('range rejected')
+		},
+		compactIfNeeded: async (agent, trigger) => {
+			seen.push(trigger)
+			return { shadowedRange: { start: 2, end: 2 } }
+		},
+	}
+	apply(makeCtx({ handlers, calls, logs, warns, meter, engine }), { compactAtTokens: 100000, retainTokens: 40000, minIntervalMs: 0, trigger: 'pressure' })
+	await handlers.get('agent/pre-step')({ agent: { session }, messages: [], signal: undefined }, () => Promise.resolve())
+	check('trigger 可配（回退时用 pressure）', seen.join(',') === 'pressure', JSON.stringify(seen))
+}
+
+{
+	// 自定义「时机偏早」文案：引擎换措辞时不必改代码
+	const handlers = new Map()
+	const logs = []
+	const warns = []
+	const surface = { nodes: [1, 2, 3, 4], replaceGeneration: 0 }
+	const types = new Map([[1, 'system/message'], [2, 'user/message'], [3, 'user/message'], [4, 'user/message']])
+	const tok = new Map([[1, 20000], [2, 30000], [3, 30000], [4, 30000]])
+	const session = { id: 's4', surface, eventAt: (seq) => ({ type: types.get(seq) }) }
+	const meter = { measure: () => ({ totalTokens: 110000, nodes: surface.nodes.map((seq) => ({ seq, tokens: tok.get(seq) })) }) }
+	const engine = { compactIfNeeded: async () => { throw new Error('summary too big for this surface') } }
+	apply(makeCtx({ handlers, calls: [], logs, warns, meter, engine }), { compactAtTokens: 100000, retainTokens: 40000, minIntervalMs: 0, tooEarlyPattern: 'too big for this surface' })
+	await handlers.get('agent/pre-step')({ agent: { session }, messages: [], signal: undefined }, () => Promise.resolve())
+	check('tooEarlyPattern 可配（认自定义文案）', warns.length === 0 && logs.some((l) => l.includes('too early')), JSON.stringify({ warns, logs }))
+
+	// 留空 = 关闭特判 → 同样的文案被当成真实失败：保持武装 + 告警
+	const handlers2 = new Map()
+	const warns2 = []
+	apply(makeCtx({ handlers: handlers2, calls: [], logs: [], warns: warns2, meter, engine }), { compactAtTokens: 100000, retainTokens: 40000, minIntervalMs: 0, tooEarlyPattern: '' })
+	await handlers2.get('agent/pre-step')({ agent: { session: { ...session, id: 's4b' } }, messages: [], signal: undefined }, () => Promise.resolve())
+	check('tooEarlyPattern 留空 = 关闭特判（走真实失败）', warns2.some((l) => l.includes('failed')), JSON.stringify(warns2))
+}
+
+{
+	// logLevel 可配 + 热改立即生效（每次都 get() 读当前值）
+	const w = makeWorld({ logLevel: 'silent' })
+	w.push('system/message', 20000)
+	for (let i = 0; i < 4; i += 1) w.push('user/message', 25000)
+	await w.handlers.get('agent/pre-step')({ agent: w.agent, messages: [], signal: undefined }, () => Promise.resolve())
+	check('logLevel=silent 时不输出', w.logs.length === 0 && w.warns.length === 0, JSON.stringify(w.logs))
+	check('logLevel=silent 不影响压缩本身', w.calls.length === 1)
+}
+
+{
+	// loader 传进来的是 { get } 引用对象：必须解引用，否则 Number.isFinite(ref) 不成立会直接抛
+	const compactRef = volatileRef(100000)
+	const retainRef = volatileRef(40000)
+	const w = makeWorld({ compactAtTokens: compactRef, retainTokens: retainRef })
+	w.push('system/message', 20000)
+	for (let i = 0; i < 4; i += 1) w.push('user/message', 25000)
+	await w.handlers.get('agent/pre-step')({ agent: w.agent, messages: [], signal: undefined }, () => Promise.resolve())
+	check('volatile 引用字段被解引用（不误判为非法数值）', w.calls.length === 1, JSON.stringify(w.calls))
+
+	// 热改：阈值抬到 200K 后 120K 视为未越线 → 重新武装，不压
+	compactRef[WRITE](200000)
+	w.session.id = 's1-hot'
+	await w.handlers.get('agent/pre-step')({ agent: w.agent, messages: [], signal: undefined }, () => Promise.resolve())
+	check('热改阈值立即生效（未越线则不压）', w.calls.length === 1, JSON.stringify(w.calls))
+
+	// 热改出一个非法组合（retain 2× > compactAt）→ 运行期钳制并告警，而不是卡死会话
+	retainRef[WRITE](160000)
+	w.grow(200000)
+	w.session.id = 's1-hot2'
+	await w.handlers.get('agent/pre-step')({ agent: w.agent, messages: [], signal: undefined }, () => Promise.resolve())
+	check('热改成非法组合时钳制并告警', w.warns.some((l) => l.includes('clamping')), JSON.stringify(w.warns))
+}
+
+{
+	// 非法组合在装载时仍然直接报错（schema 管不了跨字段关系）
+	const bare = () => ({ get: () => undefined, on: () => {}, effect: () => {}, sessionProjections: { snapshot: () => ({ values: {} }) } })
+	let threw = false
+	try {
+		apply(bare(), { compactAtTokens: volatileRef(100000), retainTokens: volatileRef(60000) })
+	} catch {
+		threw = true
+	}
+	check('引用字段的非法组合装载时被拒', threw)
 }
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILED`)

@@ -1,10 +1,10 @@
 # This bundle layer declares the mount row; that is the ONLY declaration of
 # `id: step-compact` anywhere.
 #
-# Why the row lives here and nowhere else (verified on dsh 0.1.5-rc.2):
-# the loader keys every entry by id (`EntryTree.update`, cordis-plugin-loader
-# lib/index.js:91) and refuses the whole profile when two layers contribute the
-# same id:
+# Why the row lives here and nowhere else (verified on dsh 0.2.0-rc.2, and
+# 0.1.5-rc.2 before it): the loader keys every entry by id (`EntryTree.update`,
+# cordis-plugin-loader lib/index.js:91) and refuses the whole profile when two
+# layers contribute the same id:
 #
 #   Error: dsh: plugin tree failed to load: failed to apply loader entry
 #   include (cordis:include): duplicate loader entry id: step-compact
@@ -17,12 +17,27 @@
 # declaring the row in a later layer alone makes this layer warn
 # `patch: entry "step-compact" not found`.
 #
-# Tune compactAtTokens/retainTokens/minIntervalMs by editing this file (the row
-# below), or by an id-targeted config row in $DSH_HOME/cordis.patch.yml — do NOT
-# add a second declaration of the row in $DSH_HOME/profiles/<name>/cordis.patch.yml.
+# Tune the values by editing this file (the row below), or by an id-targeted
+# config row in $DSH_HOME/cordis.patch.yml — do NOT add a second declaration of
+# the row in $DSH_HOME/profiles/<name>/cordis.patch.yml.
 #
 # A config patch REPLACES the whole block (no deep merge), so an override layer
-# must restate every key it wants to keep.
+# must restate every key it wants to keep. The switches and enum knobs
+# (hookPreStep / hookTurnStopping / skipInboundSteps / trigger / logLevel /
+# tooEarlyPattern) are not listed here on purpose: when the plugin can resolve
+# `@deepseek-ai/schemastery` it publishes a Config schema, the loader fills in
+# the documented defaults, and listing them here would only create a second copy
+# to keep in sync. The three numbers below ARE listed because a `link:` install
+# has no plugin-local node_modules, so the schema is absent and these become the
+# only source of the values that must not silently default to something else.
+#
+# Hot reload: compactAtTokens / retainTokens / minIntervalMs / trigger /
+# skipInboundSteps / logLevel / tooEarlyPattern are `.volatile()` fields, so a
+# config patch rewrites the live reference and takes effect immediately.
+# hookPreStep / hookTurnStopping are deliberately NOT volatile: they are read
+# while `apply` registers hooks, and a pure-volatile change never re-runs apply
+# (cordis-plugin-loader lib/index.js:380-382), so marking them volatile would
+# make those edits a silent no-op. Non-volatile makes the loader reload the row.
 - insert:
     - id: step-compact
       name: 'dsh-step-compact'

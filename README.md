@@ -16,6 +16,8 @@
 - **自己选压缩区间**，保留 `retainTokens` 的尾部原文、且不切断工具调用对。把选择权交给引擎
   意味着只留最后一个表面节点，agent 刚读过的东西全被换成摘要，实战表现是同一批文件被反复
   重读，见 [为什么不用引擎自己的区间](#为什么不用引擎自己的区间)。
+- **关键参数都可配**（0.4.0 起）：9 个键由 `export const Config` 声明，loader 在激活前校验；
+  调参键走 `.volatile()` 热更新、开关类键触发该行重载，两者都不用重启进程。见 [配置](#配置)。
 
 ## 与内置 compaction-basic 的关系
 
@@ -27,8 +29,8 @@
 
 两者互不干扰：内置仍是兜底（本机要到 800K 才动手）。本插件在自己那次跨越时**自选区间**调
 `engine.compactRegion(start, end, agent, signal)`；算不出区间、或引擎以「区间不合法 / 摘要压
-不小」拒绝时，退回 `compactIfNeeded(agent, 'context-overflow', ...)` —— 那正是引擎自己的
-`retainTokens=0` 选择（只留最后一个表面节点）。
+不小」拒绝时，退回 `compactIfNeeded(agent, trigger, ...)`（`trigger` 可配，默认
+`'context-overflow'`）—— 那正是引擎自己的 `retainTokens=0` 选择（只留最后一个表面节点）。
 
 内置的 `auto` 挂在 `agent/pre-step`，本插件也挂那里，两者串联执行；内置的阈值远高于本插件，
 所以通常只有本插件动手。不想要内置触发时，可以另在 profile 补丁里把 `compaction-basic` 的
@@ -36,23 +38,60 @@
 
 ## 配置
 
+插件在 `index.js` 里 `export const Config`，loader 用它在**激活前**校验并填默认值；默认值只在
+`index.js` 的 `DEFAULT_CONFIG` 里写一份，其它地方不再重复。全部 9 个键：
+
 | 键 | 默认 | 含义 |
 |---|---|---|
 | `compactAtTokens` | `100000` | 上下文长度达到该值触发一次压缩 |
 | `retainTokens` | `40000` | 压缩后**原样保留**的尾部 token 数（从表面末尾往前累加） |
 | `minIntervalMs` | `60000` | 同一会话两次**尝试**之间的最小间隔，防「表面还压不动」时空转 |
+| `trigger` | `'context-overflow'` | 退回 `compactIfNeeded` 时上报的触发原因，`'context-overflow'` \| `'pressure'` |
+| `hookPreStep` | `true` | 是否挂 `agent/pre-step`（步级主力） |
+| `hookTurnStopping` | `true` | 是否挂 `agent/turn-stopping`（回合结束兜底） |
+| `skipInboundSteps` | `true` | 有入站消息的那一步是否跳过检查（见下） |
+| `logLevel` | `'info'` | `'silent'`（不输出）\| `'warn'`（只告警）\| `'info'`（全量） |
+| `tooEarlyPattern` | `'not smaller than the shadowed'` | 引擎拒绝文案里识别「时机偏早」的正则（大小写不敏感）；**留空字符串 = 关闭该特判** |
 
-`retainTokens` 必须不超过 `compactAtTokens` 的一半，否则压完仍在阈值之上、会话会永久停在
-「已压过」状态不再压缩（装载时直接报错，不会静默）。压完的表面 ≈ system envelope + 摘要 +
-保留尾巴，本机 envelope 约 21K，所以 `100000 / 40000` 压完大约落在 65K。
+三个数值键与 `trigger` / `skipInboundSteps` / `logLevel` / `tooEarlyPattern` 标了 `.volatile()`：
+Loader 判定「纯 volatile 变更」后**只把新值写进引用、不重跑 `apply`**
+（`cordis-plugin-loader/lib/index.js:380-382`），而插件每次用都 `.get()` 读当前值，所以改这些键
+`patchReload: live`、立即生效、无需重启。`hookPreStep` / `hookTurnStopping` 决定挂不挂钩子、
+必须在 `apply` 里执行，**故意不标 volatile**——否则热改它们只会写引用值、`apply` 不重跑，变成
+既不生效也不报错的静默空操作。不标 volatile 时该字段一变，Loader 判定为普通变更并**重载这一行**
+（重新 `apply`、配置生效、内存里的 armed 状态清零），同样不用重启进程。
+`logLevel: 'silent'` 连启动行也不打印。
+
+非法值由 loader 在激活时拦下并给出字段路径，例如：
+`$.compactAtTokens expected number but got abc`、`$.logLevel expected "silent" | "warn" | "info" but got "nope"`。
+schema 表达不了跨字段关系，所以 **`retainTokens` 不得超过 `compactAtTokens` 的一半**由插件自己校验：
+装载时直接报错；热改成非法组合后没法再抛，于是运行期**钳到一半并告警一次**，不会静默卡住。
+压完的表面 ≈ system envelope + 摘要 + 保留尾巴，本机 envelope 约 21K，所以 `100000 / 40000`
+压完大约落在 65K。
 
 取值权衡：`compactAtTokens - retainTokens` 决定一个压缩周期能涨多少，从而决定压缩频次。
 默认值在本机约每 55K 增长压一次；`retainTokens` 调大 → 保留的原文更多、重读更少，但压得更勤。
 
+`skipInboundSteps`：`agent/pre-step` 发生在用户消息**上屏之前**，在这里压缩会把「消息上屏」
+卡在一次摘要调用后面（0.2.0 正是为此改挂回合结束）。默认 `true` = 跳过带入站消息的那一步，
+代价是用户提交那一刻若刚好越线，那一轮请求仍按压缩前的规模发出。设 `false` 可在越线当步就压。
+
+### schema 缺失时的退化
+
+`Config` 的 schemastery 是**动态解析**的（先本模块、再 `process.argv[1]` 的 dsh 入口），解析不到
+就让 `Config` 保持 `undefined`：`link:` 安装时插件源码目录没有 `node_modules`，静态 `import` 失败
+会让整个插件加载失败。没有 schema 时 loader 不做校验、不填默认值，插件按 `DEFAULT_CONFIG`
+取值（行为一致），设置页里也不会出现这些字段。启动日志最后一字段会写明当前是 `schema=present`
+还是 `schema=absent`。
+
 ## 安装
 
-```powershell
-dsh plugin --profile web add link:D:/dsh-all/dsh-mng/dsh-step-compact
+```bash
+# 正式部署：打进 tarball 安装（profile 的 node_modules 里能解析到 schemastery → schema 生效）
+dsh plugin --profile web add file:/path/to/dsh-step-compact-0.3.0.tgz
+
+# 开发机：软链源码（没有 node_modules → schema 退化为 absent，行为不变）
+dsh plugin --profile web add link:/path/to/dsh-step-compact
 ```
 
 这一步只做两件事：把 `link:` 写进 `profiles/web/package.json` 的 `dependencies`，并把
@@ -65,11 +104,15 @@ dsh plugin --profile web add link:D:/dsh-all/dsh-mng/dsh-step-compact
 ```yaml
 - id: step-compact
   config:
-    compactAtTokens: 100000
-    minIntervalMs: 60000
+    compactAtTokens: 60000
+    retainTokens: 20000
+    logLevel: warn
 ```
 
-注意 patch 语义是**命中行替换整个 config，不深合并**——两个键都要重述。
+注意 patch 语义是**命中行替换整个 config，不深合并**。schema 生效时没写的键由 loader 填默认值，
+所以不必重述全部 9 个键；但 `retainTokens` 与 `compactAtTokens` 这对关系要一起看——只把
+`compactAtTokens` 改小（比如 50000）而 `retainTokens` 落到默认 40000，就违反了「不超过一半」，
+装载时会报错、该行不激活（故意做成响的，不静默改你的数）。
 
 ### 千万别在第二层再 insert 同一个 id
 
@@ -97,13 +140,16 @@ loader 按 id 建索引，两层各贡献一行 `step-compact` 就撞车。**而
 
 装完当前部署是「包内 insert + home 层 config 覆盖」，实测：
 
-```powershell
-dsh web --help                                  # 末行出现 [step-compact] armed: compactAtTokens=…
-dsh --profile web --dump-config | Select-String step-compact   # 恰好一行，无 not found 警告
+```bash
+dsh --profile web --dump-config | grep -A4 step-compact   # 恰好一行，无 not found 警告
+# 启动日志（ctx.logger.info，logLevel: info 时）：
+#   armed at agent/pre-step (per-step) + agent/turn-stopping (fallback): compactAtTokens=100000,
+#   retainTokens=40000, minIntervalMs=60000, trigger=context-overflow, skipInboundSteps=true,
+#   logLevel=info, schema=present (current context length, cache reads included)
 ```
 
-bundle 清单变更（新增/移除包、改包内 `index.js`、改挂载点）需要重启 `dsh web`；之后调
-`compactAtTokens` 走 `patchReload: live`，改文件即生效。
+bundle 清单变更（新增/移除包、改包内 `index.js`、改挂载点）需要重启 `dsh web`；只改 `config`
+的补丁不必重启：调参键走 volatile 引用热更新，两个钩子开关触发该行重载。
 
 ## 挂载点：步级 + 回合级兜底
 
@@ -224,6 +270,13 @@ running，此时提交的新消息按上游语义进队列条（与「agent 正�
   长度重新判断，不需要任何基线对齐。
 - **长上下文不回落就一直不压**：如果表面大到压不动（引擎返回 `null`），插件只按
   `minIntervalMs` 重试；真正的兜底仍由内置的 80% 窗口路径承担。
+- **压完仍可能停在阈值之上**：`retainTokens ≤ compactAtTokens / 2` 保证的是「保留尾巴 + 摘要」
+  落回阈值以下，没有覆盖 system envelope（本机约 21K）特别大的情况。真发生时的表现是会话解除
+  武装后不再压缩（有日志：先 `→ condensed`，之后长时间不再出现 `compacting`），不会再报错——
+  判断方法就是看启动行里的阈值是否比 envelope + `retainTokens` 大得不够。
+- **`tooEarlyPattern` 绑引擎文案**：引擎抛的是裸 `Error`、没有错误码，只能按消息里的子串认。
+  上游改措辞后这个特判失效，退化成「每次都当真实失败告警并保持武装」——不致命，改配置里的正则
+  即可，无需改代码。
 - 子代理有自己的会话与自己的上下文长度，各自独立判断。
 
 ## 验证
@@ -234,28 +287,62 @@ running，此时提交的新消息按上游语义进队列条（与「agent 正�
 node test/mock.mjs
 ```
 
-15 条断言，覆盖：system 头不进区间、保留尾巴按 token 累加、剪切点不切工具对、退无可退给
+33 条断言，覆盖：system 头不进区间、保留尾巴按 token 累加、剪切点不切工具对、退无可退给
 `null`、计价表不一致给 `undefined`、有入站消息的步不压、延续步越线即压、压完不连压、
-`compactRegion` 被拒后退回 `compactIfNeeded`、`retainTokens` 超阈值一半时报错。
+`compactRegion` 被拒后退回 `compactIfNeeded`、`retainTokens` 超阈值一半时报错、两个钩子可单独
+关闭、`skipInboundSteps: false` 当步就压、`trigger` 透传、自定义/清空 `tooEarlyPattern`、
+`logLevel: silent` 不输出、`.volatile()` 引用对象被解引用且热改立即生效、热改成非法组合时钳制并
+告警。测试用的假 ctx 带 `logger`，所以也顺带固定了「日志走 `ctx.logger` 而不是 `console`」。
+
+### schema 生效性（真实安装布局，不起完整会话）
+
+`.volatile()` 字段在运行期是 cosmokit 的引用对象（`{ get, [write] }`），必须 `.get()` 读——这也是
+热改 config 的机制。在一个有 `node_modules` 的布局里验证 schema 本身：
+
+```bash
+T=/tmp/sc-schema-probe
+mkdir -p "$T/node_modules/@deepseek-ai" "$T/node_modules/dsh-step-compact"
+ln -s /dsh-home/profiles/web/node_modules/@deepseek-ai/schemastery "$T/node_modules/@deepseek-ai/schemastery"
+cp index.js "$T/node_modules/dsh-step-compact/"
+node --input-type=module -e "
+const { Config } = await import('$T/node_modules/dsh-step-compact/index.js')
+console.log(typeof Config, Config['~standard'].vendor)
+for (const c of [{compactAtTokens:'x'}, {logLevel:'nope'}, {trigger:'nope'}, {minIntervalMs:-1}])
+  console.log(JSON.stringify(c), '->', Config['~standard'].validate(c).issues?.[0]?.message)
+// 逐字段确认 volatile 标记：只有「每次用都读一次」的键该是 true；
+// 决定挂不挂钩子的两个开关必须是 false，否则热改它们会被 Loader 当纯 volatile 变更，
+// 只写引用值、不重跑 apply —— 既不生效也不报错的静默空操作。
+for (const k of Object.keys(Config.dict)) console.log(k, Config.dict[k].meta?.volatile === true)
+"
+
+实测输出（`vendor: schemastery`）：`compactAtTokens` / `retainTokens` / `minIntervalMs` / `trigger` /
+`skipInboundSteps` / `logLevel` / `tooEarlyPattern` 为 `true`，`hookPreStep` / `hookTurnStopping`
+为 `false`。
 
 ### 真实会话冒烟（隔离 `$DSH_HOME`）
 
-不要拿正式 profile 试。隔离一份 home，只借正式安装的包（`link:`），跑 `headless`：
+不要拿正式 profile 试。隔离一份 home，跑 `headless`。**用 tarball 安装**（profile 的
+`node_modules` 里能解析到 schemastery → schema 生效）；要复现「无 schema」路径就把 tarball 换成
+`link:` 软链：
 
 ```bash
 H=/tmp/sc-home
 rm -rf "$H"; mkdir -p "$H/profiles/headless/node_modules"
-cp "$DSH_HOME/.credentials.yaml" "$H/.credentials.yaml"     # 或直接给 DEEPSEEK_API_KEY
-ln -s /path/to/dsh-step-compact "$H/profiles/headless/node_modules/dsh-step-compact"
+npm pack                                    # → dsh-step-compact-0.3.0.tgz
+tar -xzf dsh-step-compact-0.3.0.tgz
+mv package "$H/profiles/headless/node_modules/dsh-step-compact"
+mkdir -p "$H/profiles/headless/node_modules/@deepseek-ai"
+ln -s /dsh-home/profiles/web/node_modules/@deepseek-ai/schemastery \
+      "$H/profiles/headless/node_modules/@deepseek-ai/schemastery"
 cat > "$H/profiles/headless/package.json" <<'JSON'
 { "name": "dsh-profile-headless", "private": true,
-  "dependencies": { "dsh-step-compact": "link:/path/to/dsh-step-compact" },
+  "dependencies": { "dsh-step-compact": "file:/path/to/dsh-step-compact-0.3.0.tgz" },
   "dsh": { "profile": { "bundles": [ "@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless", "dsh-step-compact" ] } } }
 JSON
 # 只做 config 覆盖，挂载行由包内 cordis.patch.yml 的 insert 声明（两层都 insert 会 boot 失败）
 cat > "$H/profiles/headless/cordis.patch.yml" <<'YML'
 - id: step-compact
-  config: { compactAtTokens: 5000, retainTokens: 200, minIntervalMs: 0 }
+  config: { compactAtTokens: 5000, retainTokens: 200, minIntervalMs: 0, logLevel: info }
 - id: permission
   name: "@deepseek-ai/dsh-permission-presets"
   config:
@@ -263,13 +350,26 @@ cat > "$H/profiles/headless/cordis.patch.yml" <<'YML'
       danger-full-access: { sandbox: danger-full-access, approval: never }
     defaultPreset: danger-full-access
 YML
-DSH_HOME="$H" dsh --profile headless --dump-config | grep -A3 step-compact   # 恰好一行，无 not found
+DSH_HOME="$H" dsh --profile headless --dump-config | grep -A4 step-compact  # 恰好一行，无 not found
 DSH_HOME="$H" dsh --profile headless "跑几条 bash 命令并贴回输出"
+```
+
+**先证明 schema 真的挂在 loader 上**（这一步不需要凭据、不需要跑回合）：把 config 改成一个非法值
+再启动，loader 会在激活前拦下这一行，并且**只有**在被拦下时才报字段路径——`Config` 解析不到时
+loader 根本不校验，所以这条输出同时证明「tarball 安装 → schema 生效」：
+
+```bash
+# cordis.patch.yml 的 step-compact 行改成 config: { compactAtTokens: 'abc' }
+DSH_HOME="$H" dsh --profile headless "say hi"
+# dsh: warning: 1 entry did not activate
+# step-compact (dsh-step-compact): ValidationError: invalid config:
+#   - $.compactAtTokens expected number but got abc (at compactAtTokens)
 ```
 
 阈值压到 5K 是为了在几十步内触发，看日志里的行为而不是看压缩效果：
 
-- `armed at agent/pre-step (per-step) + agent/turn-stopping (fallback)` —— 装载成功、配置生效；
+- `armed at agent/pre-step (per-step) + agent/turn-stopping (fallback): … schema=present` ——
+  装载成功、配置生效、schema 在；
 - `[pre-step] context=… >= …; compacting` —— 步级钩子在**回合内**真的在跑；
 - `bounded range a-b rejected (…); falling back` —— 自选区间进了引擎、被拒时有回退；
 - `[pre-step] context … → condensed a-b` —— 用**自己选的**区间压成功（`a` 是区间起点，
@@ -278,9 +378,12 @@ DSH_HOME="$H" dsh --profile headless "跑几条 bash 命令并贴回输出"
 `headless` 没有 `agentPresets`，走的是 host 平面 `ctx.compaction` 回退路径；web profile 走
 preset 作用域路径，两条都在代码里。
 
+注意 `headless` 在凭据缺失时会停在 `dsh: MISSING_CREDENTIAL: …` 并且**不打印任何插件 info 日志**
+（那一步还没到 agent 循环），此时只能靠 `--dump-config` 与上面的 ValidationError 判定装载是否正常。
+
 ## 卸载
 
-```powershell
+```bash
 dsh plugin --profile web remove dsh-step-compact
 ```
 

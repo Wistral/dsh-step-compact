@@ -9,17 +9,134 @@
  *
  * 与内置 compaction-basic 的区别：内置按窗口比例判据（默认 `窗口 × 0.8`，本机
  * 1M 窗口即 800K 才动手），本插件给一个绝对值阈值，可以远早于它触发；内置仍是
- * 兜底。内置挂在 `agent/pre-step`，本插件挂在 `agent/pre-step`（步级，见下）与
+ * 兜底。内置挂在 `agent/pre-step`；本插件挂在 `agent/pre-step`（步级）与
  * `agent/turn-stopping`（回合级兜底）两处，互不干扰。
  *
- * 挂载：host 半，无需 client 半。只改 `config` 可以热生效（patchReload: live）；
- * 换挂载点属于代码改动，需要重启 DSH。
+ * 配置：见 `Config` schema，默认值集中在 `DEFAULT_CONFIG`。数值型与「每次读一次」的调参项
+ * 标了 `.volatile()`，运行期是 cosmokit 的引用对象，代码每次都 `.get()` 读当前值，所以只改
+ * `config` 的补丁**立即生效**（patchReload: live）；`hookPreStep` / `hookTurnStopping` 决定
+ * 挂不挂钩子、必须在 apply 里执行，故意**不**标 volatile，改它们会让 Loader 重载这一行
+ * （同样不用重启进程，但会重新 apply）。
  */
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
+
 export const name = 'step-compact'
 
 // cordis 的 ctx 代理只暴露已声明 inject 的服务：读投影必须声明 sessionProjections，
 // 否则访问会抛 "cannot get property ... without inject"。
 export const inject = ['sessionProjections']
+
+/**
+ * 默认值的**唯一来源**：`Config` schema 与取值器都从这里取。以前是「index.js 一份
+ * 默认值 + cordis.patch.yml 一份默认值」，改一处忘另一处就静默不一致。
+ */
+const DEFAULT_CONFIG = Object.freeze({
+	compactAtTokens: 100000,
+	retainTokens: 40000,
+	minIntervalMs: 60000,
+	trigger: 'context-overflow',
+	hookPreStep: true,
+	hookTurnStopping: true,
+	skipInboundSteps: true,
+	logLevel: 'info',
+	tooEarlyPattern: 'not smaller than the shadowed',
+})
+
+const CONFIG_KEYS = Object.keys(DEFAULT_CONFIG)
+const LOG_LEVEL = Object.freeze({ silent: 0, warn: 1, info: 2 })
+const TRIGGERS = Object.freeze(['context-overflow', 'pressure'])
+
+/** cosmokit 的 volatile 引用协议（`Symbol.for`，跨 ESM/CJS 副本稳定）。 */
+const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
+const isVolatileRef = (value) => typeof value === 'object' && value !== null && VOLATILE_WRITE in value && typeof value.get === 'function'
+
+/**
+ * 动态解析 schemastery，用于 `Config`。
+ *
+ * 为什么不用静态 `import z from '@deepseek-ai/schemastery'`：
+ * `link:` 安装时插件源码目录里没有 node_modules，ESM 静态 import 一旦失败会让
+ * **整个插件加载失败**（同一个 profile 的 dsh-session-sync 踩过）；而且必须拿到
+ * **profile 作用域那一份**——Loader 判定 volatile 靠 `schema['~standard'].vendor
+ * === 'schemastery'` 加 cosmokit 的全局符号，换成另一份副本标记就失效。
+ * 按「本模块（正规安装 → profile 的 node_modules）→ dsh 入口 process.argv[1]」
+ * 依次试；都拿不到就让 `Config` 保持 undefined —— cordis 侧 `if (!runtime.Config)
+ * return config`（`@deepseek-ai/cordis/lib/index.js:957`）会原样放行，于是退化成
+ * 「没有 schema 校验、没有设置页」，插件本体照跑。
+ */
+function resolveSchemastery() {
+	const anchors = []
+	try {
+		anchors.push(import.meta.url)
+	} catch {}
+	const entry = process.argv?.[1]
+	if (typeof entry === 'string' && entry !== '') {
+		try {
+			anchors.push(pathToFileURL(entry).href)
+		} catch {}
+	}
+	for (const anchor of anchors) {
+		try {
+			const loaded = createRequire(anchor)('@deepseek-ai/schemastery')
+			const z = loaded?.default ?? loaded
+			if (typeof z?.object === 'function') return z
+		} catch {}
+	}
+	return null
+}
+
+const z = resolveSchemastery()
+
+/**
+ * 行 `config` 的 schema：loader 在**激活前**用它校验并填默认值（失败即本行不激活，
+ * 报错来自 loader 而不是 apply 里抛的裸 Error）。
+ * 每个字段 `.volatile()` —— 改 config 的补丁走热重载，不必重启。
+ */
+export const Config =
+	z === null
+		? undefined
+		: z
+				.object({
+					compactAtTokens: z.number().step(1).min(1).default(DEFAULT_CONFIG.compactAtTokens).volatile(),
+					retainTokens: z.number().step(1).min(0).default(DEFAULT_CONFIG.retainTokens).volatile(),
+					minIntervalMs: z.number().min(0).default(DEFAULT_CONFIG.minIntervalMs).volatile(),
+					trigger: z.union(TRIGGERS).default(DEFAULT_CONFIG.trigger).volatile(),
+					// 这两个**故意不标 volatile**：它们决定 apply 里挂不挂钩子，只写引用值不会
+					// 重新执行 apply（Loader `_commitVolatile`，cordis-plugin-loader
+					// lib/index.js:380-382 —— 纯 volatile 变更只更新引用、不重载），于是热改
+					// hookPreStep 会既不生效也不报错。不标 volatile 时该字段一变，Loader 就
+					// 判定为普通变更、重载这一行（重新 apply，配置生效，armed 状态清零）。
+					hookPreStep: z.boolean().default(DEFAULT_CONFIG.hookPreStep),
+					hookTurnStopping: z.boolean().default(DEFAULT_CONFIG.hookTurnStopping),
+					skipInboundSteps: z.boolean().default(DEFAULT_CONFIG.skipInboundSteps).volatile(),
+					logLevel: z.union(['silent', 'warn', 'info']).default(DEFAULT_CONFIG.logLevel).volatile(),
+					tooEarlyPattern: z.string().default(DEFAULT_CONFIG.tooEarlyPattern).volatile(),
+				})
+				.description('上下文压缩：触发阈值、保留尾巴、挂载点与日志')
+
+/**
+ * 装载时校验 schema 表达不了的约束（跨字段关系）。
+ * 有 schema 时类型/范围早在 loader 就拦下了，这里只剩「保留尾巴不能超过阈值一半」。
+ * 热改 config 绕过 apply，所以 `maybeCompact` 里另有一道运行期钳制。
+ */
+function validateConfig(config) {
+	if (!Number.isFinite(config.compactAtTokens) || config.compactAtTokens <= 0) throw new Error('step-compact: compactAtTokens must be a positive number')
+	if (!Number.isFinite(config.retainTokens) || config.retainTokens < 0) throw new Error('step-compact: retainTokens must be a non-negative number')
+	// 压缩后表面 ≈ system envelope + 摘要 + 保留尾巴，必须落回阈值以下才能重新武装，
+	// 否则一次「压完仍在阈值上」会让这个会话卡在 armed=false 不再压缩。
+	if (config.retainTokens * 2 > config.compactAtTokens) throw new Error(`step-compact: retainTokens (${config.retainTokens}) must not exceed half of compactAtTokens (${config.compactAtTokens})`)
+	if (!Number.isFinite(config.minIntervalMs) || config.minIntervalMs < 0) throw new Error('step-compact: minIntervalMs must be a non-negative number')
+	if (!TRIGGERS.includes(config.trigger)) throw new Error(`step-compact: trigger must be one of ${TRIGGERS.join('/')} (got ${String(config.trigger)})`)
+	if (LOG_LEVEL[config.logLevel] === undefined) throw new Error(`step-compact: logLevel must be one of ${Object.keys(LOG_LEVEL).join('/')} (got ${String(config.logLevel)})`)
+	if (typeof config.tooEarlyPattern !== 'string') throw new Error(`step-compact: tooEarlyPattern must be a string (got ${typeof config.tooEarlyPattern})`)
+	if (config.tooEarlyPattern.trim() !== '') {
+		try {
+			new RegExp(config.tooEarlyPattern)
+		} catch (error) {
+			throw new Error(`step-compact: tooEarlyPattern is not a valid regular expression: ${error?.message ?? String(error)}`)
+		}
+	}
+}
 
 /**
  * 选压缩区间：从表面尾部保留至少 `retainTokens`，且剪切点不落在工具结果上。
@@ -60,18 +177,69 @@ export function selectCompactRange({ surfaceNodes, pricedNodes, typeOf, retainTo
 	return { start: surfaceNodes[first], end: surfaceNodes[keep - 1] }
 }
 
-export function apply(ctx, config) {
-	const log = (...args) => console.log('[step-compact]', ...args)
-	const warn = (...args) => console.warn('[step-compact]', ...args)
-	// 配置由 loader 作为 apply 的第二个参数下发（ctx.config 未 inject 时不可读）。
-	const { compactAtTokens = 100000, retainTokens = 40000, minIntervalMs = 60000 } = config ?? {}
+export function apply(ctx, rawConfig) {
+	const raw = rawConfig ?? {}
 
-	if (!Number.isFinite(compactAtTokens) || compactAtTokens <= 0) throw new Error('step-compact: compactAtTokens must be a positive number')
-	if (!Number.isFinite(retainTokens) || retainTokens < 0) throw new Error('step-compact: retainTokens must be a non-negative number')
-	// 压缩后表面 ≈ system envelope + 摘要 + 保留尾巴，必须落回阈值以下才能重新武装，
-	// 否则一次「压完仍在阈值上」会让这个会话永久停摆（armed 卡在 false）。
-	if (retainTokens * 2 > compactAtTokens) throw new Error(`step-compact: retainTokens (${retainTokens}) must not exceed half of compactAtTokens (${compactAtTokens})`)
-	if (!Number.isFinite(minIntervalMs) || minIntervalMs < 0) throw new Error('step-compact: minIntervalMs must be a non-negative number')
+	/**
+	 * 取配置项。`.volatile()` 字段在运行期是 cosmokit 的引用对象
+	 * （`{ get, [write] }`，`updateVolatile` 往里写），**每次 get() 读到的都是当前
+	 * 值**——热改 config 就是靠这个立即生效的，所以这里不缓存快照。字段缺失
+	 * （拿不到 schemastery 的 link: 安装没有 schema 填默认值）才回落到 DEFAULT_CONFIG。
+	 */
+	const setting = (key) => {
+		const value = raw[key]
+		if (isVolatileRef(value)) return value.get()
+		return value ?? DEFAULT_CONFIG[key]
+	}
+
+	// 装载时校验一次初始值；schema 已经拦下类型/范围，这里只补跨字段约束。
+	validateConfig(Object.fromEntries(CONFIG_KEYS.map((key) => [key, setting(key)])))
+
+	/**
+	 * 有效保留尾巴。装载时的非法组合已经被 validateConfig 拒了；热改 config 绕过
+	 * apply，所以这里再钳一次——否则一次写反的 retainTokens 会让每个会话都卡在
+	 * 「压完仍超阈值 → 不再压缩」，而且没有任何提示。
+	 */
+	let clampedFor = ''
+	const effectiveRetainTokens = (warn) => {
+		const compactAt = setting('compactAtTokens')
+		const retain = setting('retainTokens')
+		const limit = Math.floor(compactAt / 2)
+		if (retain <= limit) {
+			clampedFor = ''
+			return retain
+		}
+		const signature = `${retain}/${compactAt}`
+		if (clampedFor !== signature) {
+			clampedFor = signature
+			warn(`retainTokens (${retain}) exceeds half of compactAtTokens (${compactAt}); clamping to ${limit} until that is fixed`)
+		}
+		return limit
+	}
+
+	/** 引擎以「摘要不比被遮蔽内容小」拒绝时说明时机偏早，不是错误。 */
+	const isTooEarly = (message) => {
+		const pattern = setting('tooEarlyPattern')
+		if (typeof pattern !== 'string' || pattern.trim() === '') return false
+		try {
+			return new RegExp(pattern, 'i').test(message)
+		} catch {
+			return false
+		}
+	}
+
+	// 日志走 ctx.logger（harness 的日志设施，负责级别过滤与会话归属），拿不到才退回
+	// console。logLevel 每次读，所以热改立刻改变输出量。
+	const log = (...args) => {
+		if (LOG_LEVEL[setting('logLevel')] < LOG_LEVEL.info) return
+		if (typeof ctx.logger?.info === 'function') ctx.logger.info(...args)
+		else console.log(...args)
+	}
+	const warn = (...args) => {
+		if (LOG_LEVEL[setting('logLevel')] < LOG_LEVEL.warn) return
+		if (typeof ctx.logger?.warn === 'function') ctx.logger.warn(...args)
+		else console.warn(...args)
+	}
 
 	/** session.id → 是否处于「已回落到阈值以下」的待触发状态；false = 已压过，等回落。 */
 	const armed = new Map()
@@ -108,7 +276,7 @@ export function apply(ctx, config) {
 					return void 0
 				}
 			},
-			retainTokens,
+			retainTokens: effectiveRetainTokens(warn),
 		})
 	}
 
@@ -138,7 +306,7 @@ export function apply(ctx, config) {
 				warn(`session ${agent.session.id}: bounded range ${range.start}-${range.end} rejected (${message}); falling back to the engine's own selection`)
 			}
 		}
-		return engine.compactIfNeeded(agent, 'context-overflow', signal)
+		return engine.compactIfNeeded(agent, setting('trigger'), signal)
 	}
 
 	/** @param where - 触发本次检查的钩子名，只进日志，方便分辨步级/回合级。 */
@@ -148,10 +316,12 @@ export function apply(ctx, config) {
 		const session = agent.session
 		if (inFlight.has(session.id)) return
 
+		const compactAt = setting('compactAtTokens')
+		const minInterval = setting('minIntervalMs')
 		const { tokens, source } = contextLength(session)
 		if (tokens === undefined) return
 		// 回落到阈值以下 → 重新武装；只有「从阈值下方涨上来」的那一次才触发。
-		if (tokens < compactAtTokens) {
+		if (tokens < compactAt) {
 			armed.set(session.id, true)
 			// 重新武装时清掉节流戳：上一次压缩过后又回落再涨上来，是一次新的跨越，
 			// 不该被「距离上次尝试不足 minIntervalMs」压掉。
@@ -160,27 +330,27 @@ export function apply(ctx, config) {
 		}
 		if (armed.get(session.id) === false) return
 		const now = Date.now()
-		if (now - (lastAttempt.get(session.id) ?? 0) < minIntervalMs) return
+		if (now - (lastAttempt.get(session.id) ?? 0) < minInterval) return
 		lastAttempt.set(session.id, now)
 
 		inFlight.add(session.id)
 		try {
-			log(`session ${session.id}: [${where}] context=${tokens} (${source}) >= ${compactAtTokens}; compacting`)
+			log(`session ${session.id}: [${where}] context=${tokens} (${source}) >= ${compactAt}; compacting`)
 			const result = await compact(agent, signal)
 			if (result === null || result === undefined) {
 				// 此刻没有可缩减的段落（表面太小、或全在保留尾巴里）。保持武装，
 				// 但由 minIntervalMs 节流，等表面长大后重试。
-				log(`session ${session.id}: [${where}] context ${tokens} reached ${compactAtTokens}, nothing condensable yet (retry after ${minIntervalMs}ms)`)
+				log(`session ${session.id}: [${where}] context ${tokens} reached ${compactAt}, nothing condensable yet (retry after ${minInterval}ms)`)
 			} else {
 				armed.set(session.id, false)
 				const range = result.shadowedRange
-				log(`session ${session.id}: [${where}] context ${tokens} reached ${compactAtTokens} → condensed ${range === undefined ? '?' : `${range.start}-${range.end}`}`)
+				log(`session ${session.id}: [${where}] context ${tokens} reached ${compactAt} → condensed ${range === undefined ? '?' : `${range.start}-${range.end}`}`)
 			}
 		} catch (error) {
 			const message = error?.message ?? String(error)
 			if (signal !== undefined && signal.aborted) {
 				log(`session ${session.id}: [${where}] compaction at context ${tokens} cancelled`)
-			} else if (/not smaller than the shadowed/i.test(message)) {
+			} else if (isTooEarly(message)) {
 				// 引擎嫌摘要不比被遮蔽内容小（表面太小）。这不是错误，只是时机偏早：
 				// 标记为已压、等上下文回落再重新武装，避免每步空转一次摘要调用。
 				armed.set(session.id, false)
@@ -202,29 +372,35 @@ export function apply(ctx, config) {
 	// 等于整轮请求都按压缩前的规模发出去——那些会话平均每步上下文 301K、p50 320K、
 	// 峰值 678K。
 	//
-	// 有入站消息的这一步跳过：pre-step 发生在 `session.append('user/message')` **之前**，
-	// 在这里压缩会把「消息上屏」卡在一次摘要调用后面（v0.2.0 正是为此改挂回合结束的）。
-	// 延续步（模型刚交了工具调用、正在回传结果）没有这个顾虑，而它恰恰是上下文增长最快
-	// 的地方——每一步都可能是几十 KB 的工具结果。代价：用户提交那一刻若刚好越线，
-	// 那一轮请求仍按压缩前的规模发出，压缩发生在下一步。
-	ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
-		try {
-			if (!Array.isArray(messages) || messages.length === 0) await maybeCompact(agent, signal, 'pre-step')
-		} catch (error) {
-			warn('pre-step check failed:', error?.message ?? String(error))
-		}
-		return next()
-	})
+	// 有入站消息的这一步跳过（`skipInboundSteps: true`）：pre-step 发生在
+	// `session.append('user/message')` **之前**，在这里压缩会把「消息上屏」卡在一次
+	// 摘要调用后面（v0.2.0 正是为此改挂回合结束的）。延续步（模型刚交了工具调用、
+	// 正在回传结果）没有这个顾虑，而它恰恰是上下文增长最快的地方——每一步都可能是
+	// 几十 KB 的工具结果。代价：用户提交那一刻若刚好越线，那一轮请求仍按压缩前的
+	// 规模发出，压缩发生在下一步。设 false 可在越线当步就压，代价是上屏延迟。
+	if (setting('hookPreStep') !== false) {
+		ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
+			try {
+				const inbound = Array.isArray(messages) && messages.length > 0
+				if (!(setting('skipInboundSteps') && inbound)) await maybeCompact(agent, signal, 'pre-step')
+			} catch (error) {
+				warn('pre-step check failed:', error?.message ?? String(error))
+			}
+			return next()
+		})
+	}
 
 	// 钩子 2：回合级（`agent/turn-stopping`）—— 兜住「本回合最后一步之后才越线」的情况：
 	// 那一步之后再没有 pre-step，只有回合结束这一次机会。
-	ctx.on('agent/turn-stopping', async ({ agent, signal }) => {
-		try {
-			await maybeCompact(agent, signal, 'turn-stopping')
-		} catch (error) {
-			warn('turn-stopping check failed:', error?.message ?? String(error))
-		}
-	})
+	if (setting('hookTurnStopping') !== false) {
+		ctx.on('agent/turn-stopping', async ({ agent, signal }) => {
+			try {
+				await maybeCompact(agent, signal, 'turn-stopping')
+			} catch (error) {
+				warn('turn-stopping check failed:', error?.message ?? String(error))
+			}
+		})
+	}
 
 	ctx.effect(() => () => {
 		armed.clear()
@@ -232,5 +408,8 @@ export function apply(ctx, config) {
 		inFlight.clear()
 	})
 
-	log(`armed at agent/pre-step (per-step) + agent/turn-stopping (fallback): compactAtTokens=${compactAtTokens}, retainTokens=${retainTokens}, minIntervalMs=${minIntervalMs} (current context length, cache reads included)`)
+	const hooks = [setting('hookPreStep') !== false ? 'agent/pre-step (per-step)' : null, setting('hookTurnStopping') !== false ? 'agent/turn-stopping (fallback)' : null].filter(Boolean)
+	log(
+		`armed at ${hooks.length === 0 ? '(no hook enabled!)' : hooks.join(' + ')}: compactAtTokens=${setting('compactAtTokens')}, retainTokens=${setting('retainTokens')}, minIntervalMs=${setting('minIntervalMs')}, trigger=${setting('trigger')}, skipInboundSteps=${setting('skipInboundSteps')}, logLevel=${setting('logLevel')}, schema=${Config === undefined ? 'absent' : 'present'} (current context length, cache reads included)`,
+	)
 }
