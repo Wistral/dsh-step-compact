@@ -18,6 +18,9 @@
   重读，见 [为什么不用引擎自己的区间](#为什么不用引擎自己的区间)。
 - **关键参数都可配**（0.4.0 起）：9 个键由 `export const Config` 声明，loader 在激活前校验；
   调参键走 `.volatile()` 热更新、开关类键触发该行重载，两者都不用重启进程。见 [配置](#配置)。
+- 声明 schema 用的 schemastery 走**动态解析**（0.5.0 起 ESM 优先、CJS 兜底）：解析失败时降级为
+  「无 schema、无参数入口」并在日志里写明原因，而不是像 0.4.0 那样静默降级——
+  见 [schema 缺失时的退化](#schema-缺失时的退化)。
 
 ## 与内置 compaction-basic 的关系
 
@@ -78,17 +81,32 @@ schema 表达不了跨字段关系，所以 **`retainTokens` 不得超过 `compa
 
 ### schema 缺失时的退化
 
-`Config` 的 schemastery 是**动态解析**的（先本模块、再 `process.argv[1]` 的 dsh 入口），解析不到
-就让 `Config` 保持 `undefined`：`link:` 安装时插件源码目录没有 `node_modules`，静态 `import` 失败
-会让整个插件加载失败。没有 schema 时 loader 不做校验、不填默认值，插件按 `DEFAULT_CONFIG`
-取值（行为一致），设置页里也不会出现这些字段。启动日志最后一字段会写明当前是 `schema=present`
-还是 `schema=absent`。
+`Config` 的 schemastery 是**动态解析**的，顺序是 **ESM 动态 `import()` 优先 → CJS `createRequire`
+兜底**，解析不到就让 `Config` 保持 `undefined`：`link:` 安装时插件源码目录没有 `node_modules`，
+静态 `import` 失败会让整个插件加载失败。没有 schema 时 loader 不做校验、不填默认值，插件按
+`DEFAULT_CONFIG` 取值（行为一致），设置页里也不会出现这些字段。启动日志最后一字段会写明当前是
+`schema=present` 还是 `schema=absent`，`schema=absent` 时**另有一条 warning 写明每一路的失败原因**。
+
+**为什么必须是 ESM 优先（0.5.0 修的线上故障）**：0.4.0 只走 CJS，而 schemastery 的 CJS 入口
+`lib/index.cjs` 会 `require()` ESM-only 的 `@deepseek-ai/cosmokit`，启动期并发加载时 Node 抛
+
+```
+Error [ERR_REQUIRE_ESM_RACE_CONDITION]: Cannot require() ES Module .../@deepseek-ai/cosmokit/lib/index.js
+because it is not yet fully loaded.
+ (From .../@deepseek-ai/schemastery/lib/index.cjs in non-loader-hook thread)
+```
+
+CJS 一路失败 → `Config` 是 `undefined` → Loader 状态 `absent` → **GUI 里没有任何参数配置入口**
+（插件本体照跑，所以症状只表现为「设置页看不到这个插件」）。ESM 路径没有这个竞态，同 profile 里
+用静态 import 的 `@shawnkung/dsh-balance-monitor` 一直是 `schema`。判定 schema 是否被 Loader 认下
+还要求 `Schema[Symbol.for('schemastery')] === true`、`type` 是字符串、`meta` 是对象 —— schemastery
+3.18.4 的 `z.object({...})` 都满足（`test/schema-resolution.mjs` 把这三点都钉住了）。
 
 ## 安装
 
 ```bash
 # 正式部署：打进 tarball 安装（profile 的 node_modules 里能解析到 schemastery → schema 生效）
-dsh plugin --profile web add file:/path/to/dsh-step-compact-0.3.0.tgz
+dsh plugin --profile web add file:/path/to/dsh-step-compact-0.5.0.tgz
 
 # 开发机：软链源码（没有 node_modules → schema 退化为 absent，行为不变）
 dsh plugin --profile web add link:/path/to/dsh-step-compact
@@ -294,6 +312,36 @@ node test/mock.mjs
 `logLevel: silent` 不输出、`.volatile()` 引用对象被解引用且热改立即生效、热改成非法组合时钳制并
 告警。测试用的假 ctx 带 `logger`，所以也顺带固定了「日志走 `ctx.logger` 而不是 `console`」。
 
+### schema 解析路径的回归（0.4.0 那个「没有参数入口」的故障）
+
+`node test/schema-resolution.mjs`（7 条断言）在两个**独立**的临时沙箱里各放一份本插件的
+`index.js`：一个不给 schemastery（断言 `Config === undefined` 且不抛错，即降级路径），一个软链
+进真实的那一份（断言 `Config` 是函数、`~standard.vendor === 'schemastery'`、
+`Symbol.for('schemastery')/type/meta` 三件套齐全、9 个默认值填得出来、volatile 字段仍是
+`{ get, [symbol] }` 引用对象、非法值会抛）。两个沙箱必须分开：Node 按父模块缓存 ESM 解析结果，
+「先失败、后补软链、再 import」拿到的还是第一次的结果。
+
+端到端复现（要看见 Loader 那一侧的真实结果，就得走**和线上一样的 CLI 启动路径**，而不是直接
+`import()`）：把一份 home 复制到沙箱，插件文件末尾临时追加一个只写 `diag.json` 的诊断块，然后
+
+```bash
+DSH_HOME=/tmp/sc2b/home timeout 70 node /usr/local/bin/dsh --profile web --port 3099 --no-open
+```
+
+同一个沙箱里对 0.4.0 与 0.5.0 各跑一次，实测：
+
+```json
+// 0.4.0（只有 CJS 一路）
+{"configExport":"undefined"}                      // → Loader 记 absent → GUI 无参数入口
+// 0.5.0（ESM 优先）
+{"configExport":"function","vendor":"schemastery","filled":{"compactAtTokens":100000,"logLevel":"info"}}
+```
+
+0.4.0 的失败原因在同一环境里由诊断块抓到了原文（`tries[0].code`）：
+`ERR_REQUIRE_ESM_RACE_CONDITION ... cosmokit/lib/index.js because it is not yet fully loaded`
+—— ESM 那一路同时记为 `ok: true, object: "function"`。沙箱里跑的是完整 profile，记得先给补丁
+层的 `session-sync` 加 `disabled: true`，别让沙箱去读写 NAS 上的会话。
+
 ### schema 生效性（真实安装布局，不起完整会话）
 
 `.volatile()` 字段在运行期是 cosmokit 的引用对象（`{ get, [write] }`），必须 `.get()` 读——这也是
@@ -328,15 +376,15 @@ for (const k of Object.keys(Config.dict)) console.log(k, Config.dict[k].meta?.vo
 ```bash
 H=/tmp/sc-home
 rm -rf "$H"; mkdir -p "$H/profiles/headless/node_modules"
-npm pack                                    # → dsh-step-compact-0.3.0.tgz
-tar -xzf dsh-step-compact-0.3.0.tgz
+npm pack                                    # → dsh-step-compact-0.5.0.tgz
+tar -xzf dsh-step-compact-0.5.0.tgz
 mv package "$H/profiles/headless/node_modules/dsh-step-compact"
 mkdir -p "$H/profiles/headless/node_modules/@deepseek-ai"
 ln -s /dsh-home/profiles/web/node_modules/@deepseek-ai/schemastery \
       "$H/profiles/headless/node_modules/@deepseek-ai/schemastery"
 cat > "$H/profiles/headless/package.json" <<'JSON'
 { "name": "dsh-profile-headless", "private": true,
-  "dependencies": { "dsh-step-compact": "file:/path/to/dsh-step-compact-0.3.0.tgz" },
+  "dependencies": { "dsh-step-compact": "file:/path/to/dsh-step-compact-0.5.0.tgz" },
   "dsh": { "profile": { "bundles": [ "@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless", "dsh-step-compact" ] } } }
 JSON
 # 只做 config 覆盖，挂载行由包内 cordis.patch.yml 的 insert 声明（两层都 insert 会 boot 失败）

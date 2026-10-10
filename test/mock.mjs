@@ -63,7 +63,13 @@ function makeCtx({ handlers, calls, logs, warns, meter, engine, projections }) {
 		effect: () => {},
 		logger: {
 			info: (...args) => logs.push(args.join(' ')),
-			warn: (...args) => warns.push(args.join(' ')),
+			// 仓库工作区是 `link:` 形态、没有 node_modules，schemastery 必然解析不到，这条降级
+			// 说明是所有用例的共同噪声（它本身由 test/schema-resolution.mjs 专项覆盖），过滤掉
+			// 才能继续用「warns 为空」表达「这条路径不该告警」。
+			warn: (...args) => {
+				const line = args.join(' ')
+				if (!line.startsWith('Config schema 不可用')) warns.push(line)
+			},
 		},
 		sessionProjections: projections ?? { snapshot: () => ({ values: {} }) },
 	}

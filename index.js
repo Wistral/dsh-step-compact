@@ -17,6 +17,10 @@
  * `config` 的补丁**立即生效**（patchReload: live）；`hookPreStep` / `hookTurnStopping` 决定
  * 挂不挂钩子、必须在 apply 里执行，故意**不**标 volatile，改它们会让 Loader 重载这一行
  * （同样不用重启进程，但会重新 apply）。
+ *
+ * `Config` 用的 schemastery 是**运行期解析**的（ESM 动态 import 优先、CJS 兜底，见
+ * `resolveSchemastery`）：拿不到就降级成「无 schema、无设置页入口」，原因写进日志，
+ * 插件本体照跑——这条降级路径存在的意义是「设置页缺失」不能升级成「插件加载失败」。
  */
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
@@ -52,19 +56,10 @@ const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
 const isVolatileRef = (value) => typeof value === 'object' && value !== null && VOLATILE_WRITE in value && typeof value.get === 'function'
 
 /**
- * 动态解析 schemastery，用于 `Config`。
- *
- * 为什么不用静态 `import z from '@deepseek-ai/schemastery'`：
- * `link:` 安装时插件源码目录里没有 node_modules，ESM 静态 import 一旦失败会让
- * **整个插件加载失败**（同一个 profile 的 dsh-session-sync 踩过）；而且必须拿到
- * **profile 作用域那一份**——Loader 判定 volatile 靠 `schema['~standard'].vendor
- * === 'schemastery'` 加 cosmokit 的全局符号，换成另一份副本标记就失效。
- * 按「本模块（正规安装 → profile 的 node_modules）→ dsh 入口 process.argv[1]」
- * 依次试；都拿不到就让 `Config` 保持 undefined —— cordis 侧 `if (!runtime.Config)
- * return config`（`@deepseek-ai/cordis/lib/index.js:957`）会原样放行，于是退化成
- * 「没有 schema 校验、没有设置页」，插件本体照跑。
+ * CJS 兜底路径的锚点：本模块（正规安装 → profile 的 node_modules）→ dsh 入口
+ * `process.argv[1]`。
  */
-function resolveSchemastery() {
+function requireAnchors() {
 	const anchors = []
 	try {
 		anchors.push(import.meta.url)
@@ -75,17 +70,62 @@ function resolveSchemastery() {
 			anchors.push(pathToFileURL(entry).href)
 		} catch {}
 	}
-	for (const anchor of anchors) {
+	return anchors
+}
+
+/** 解析失败的原因，供 `apply` 里的启动日志打印（此前是静默降级，排查不到）。 */
+const SCHEMA_LOAD_ERRORS = []
+const describeError = (error) => `${error?.code ?? error?.name ?? 'Error'}: ${String(error?.message ?? error).split('\n')[0].slice(0, 240)}`
+
+/**
+ * 动态解析 schemastery，用于 `Config`。
+ *
+ * **顺序：ESM 动态 `import()` 优先，CJS `createRequire` 兜底。** 这条顺序是实测换来的：
+ * schemastery 的 CJS 入口 `lib/index.cjs` 会 `require()` ESM-only 的 `@deepseek-ai/cosmokit`，
+ * 启动期并发加载时 Node 直接抛
+ * `ERR_REQUIRE_ESM_RACE_CONDITION: Cannot require() ES Module .../cosmokit/lib/index.js
+ * because it is not yet fully loaded`；CJS 这条路一失败，`Config` 就退化成 undefined，
+ * Loader 记到的状态是 `absent`，**GUI 里看不到任何参数配置入口**（本插件 0.4.0 的实际
+ * 故障）。ESM 路径没有这个竞态，profile 里 `@shawnkung/dsh-balance-monitor` 用静态
+ * import 一直是好的。
+ *
+ * 为什么不用静态 `import z from '@deepseek-ai/schemastery'`：`link:` 安装时插件源码目录
+ * 里没有 node_modules，ESM 静态 import 一旦失败会让**整个插件加载失败**（同一个 profile
+ * 的 dsh-session-sync 踩过）；而且必须拿到 **profile 作用域那一份**——Loader 判定 volatile
+ * 靠 `schema['~standard'].vendor === 'schemastery'` 加 cosmokit 的全局符号，换成另一份
+ * 副本标记就失效。动态 import 与 createRequire 都从本模块 URL 出发，拿到的就是这一份。
+ *
+ * 都拿不到就让 `Config` 保持 undefined —— cordis 侧 `if (!runtime.Config) return config`
+ * （`@deepseek-ai/cordis/lib/index.js:957`）会原样放行，于是退化成「没有 schema 校验、
+ * 没有设置页」，插件本体照跑；失败原因记进 SCHEMA_LOAD_ERRORS 由 apply 打日志。
+ *
+ * 顶层 `await` 安全：Loader 用 `await import(...)` 导入插件模块
+ * （`@deepseek-ai/cordis-plugin-loader/lib/index.js:214-227`），`import()` 会等模块（含
+ * TLA）求值完才返回，所以 Loader 读到 `Config` 时它已经初始化。
+ */
+async function resolveSchemastery() {
+	try {
+		const loaded = await import('@deepseek-ai/schemastery')
+		const z = loaded?.default ?? loaded
+		if (typeof z?.object === 'function') return z
+		SCHEMA_LOAD_ERRORS.push('esm import: 模块没有 object() 导出')
+	} catch (error) {
+		SCHEMA_LOAD_ERRORS.push(`esm import: ${describeError(error)}`)
+	}
+	for (const anchor of requireAnchors()) {
 		try {
 			const loaded = createRequire(anchor)('@deepseek-ai/schemastery')
 			const z = loaded?.default ?? loaded
 			if (typeof z?.object === 'function') return z
-		} catch {}
+			SCHEMA_LOAD_ERRORS.push(`require(${anchor}): 模块没有 object() 导出`)
+		} catch (error) {
+			SCHEMA_LOAD_ERRORS.push(`require(${anchor}): ${describeError(error)}`)
+		}
 	}
 	return null
 }
 
-const z = resolveSchemastery()
+const z = await resolveSchemastery()
 
 /**
  * 行 `config` 的 schema：loader 在**激活前**用它校验并填默认值（失败即本行不激活，
@@ -407,6 +447,10 @@ export function apply(ctx, rawConfig) {
 		lastAttempt.clear()
 		inFlight.clear()
 	})
+
+	// schema 拿不到时不再静默：把这行的参数入口为什么没出现（GUI 设置页看不到本插件）
+	// 的原因写进日志，否则只能靠 inspect 看到 Loader 状态 absent，无从下手。
+	if (Config === undefined) warn(`Config schema 不可用，本次运行没有参数校验与设置页入口；schemastery 解析失败原因: ${SCHEMA_LOAD_ERRORS.join(' | ') || '(未知)'}`)
 
 	const hooks = [setting('hookPreStep') !== false ? 'agent/pre-step (per-step)' : null, setting('hookTurnStopping') !== false ? 'agent/turn-stopping (fallback)' : null].filter(Boolean)
 	log(
