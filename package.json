@@ -1,33 +1,44 @@
 {
-  "name": "dsh-step-compact",
-  "version": "0.5.0",
-  "description": "上下文长度达到阈值（含命中缓存的输入 token）就触发一次上下文压缩的 DSH 插件；步级（agent/pre-step）为主、回合结束兜底，自选压缩区间并保留尾部原文。",
-  "type": "module",
-  "main": "index.js",
-  "exports": {
-    ".": "./index.js",
-    "./package.json": "./package.json"
-  },
-  "files": [
-    "index.js",
-    "cordis.patch.yml",
-    "README.md"
-  ],
-  "scripts": {
-    "test": "node test/mock.mjs && node test/schema-resolution.mjs"
-  },
-  "license": "MIT",
-  "keywords": [
-    "dsh",
-    "dsh-plugin",
-    "deepseek-harness",
-    "compaction",
-    "context",
-    "token"
-  ],
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    }
-  }
+	"name": "dsh-step-compact",
+	"version": "0.7.0",
+	"description": "上下文长度达到阈值（含命中缓存的输入 token）就触发一次上下文压缩的 DSH 插件；步级（agent/pre-step）为主、回合结束兜底，自选压缩区间并保留尾部原文，另带设置页参数表单与历史收益统计。",
+	"type": "module",
+	"main": "index.js",
+	"exports": {
+		".": "./index.js",
+		"./client": "./client.js",
+		"./package.json": "./package.json"
+	},
+	"files": [
+		"index.js",
+		"client.js",
+		"lib",
+		"cordis.patch.yml",
+		"README.md",
+		"CHANGELOG.md"
+	],
+	"scripts": {
+		"test": "node test/mock.mjs && node test/schema-resolution.mjs && node test/stats.mjs && node test/client.mjs"
+	},
+	"license": "MIT",
+	"keywords": [
+		"dsh",
+		"dsh-plugin",
+		"deepseek-harness",
+		"compaction",
+		"context",
+		"token"
+	],
+	"dsh": {
+		"bundle": {
+			"patch": "./cordis.patch.yml"
+		},
+		"client": {
+			"platform": "web",
+			"inject": [
+				"@deepseek-ai/dsh-client-ui-settings-plugins",
+				"@deepseek-ai/dsh-client-ui-settings"
+			]
+		}
+	}
 }

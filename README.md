@@ -5,8 +5,10 @@
 - 判据是「当前上下文长度」——下一次请求要发出去的 prompt 规模，取
   `ctx.tokenMeter.measure(session).totalTokens`（provider 实测，含命中缓存的输入）；
   拿不到 tokenMeter 时退回 `contextPressure` 投影的 `projectedTokens`。
-- 达到 `compactAtTokens`（默认 100000）压一次；压完等上下文回落到阈值以下**重新武装**，
-  下次再涨上来才再压。所以压完不会连着压，也不会把历史一次性全补掉。
+- 达到 `compactAtTokens`（默认 100000）压一次；压完记下当时的长度当基准，等再涨**一个压缩
+  周期**（`compactAtTokens - retainTokens`）才**重新武装**，下次再涨上来才再压。
+  所以压完不会连着压，也不会把历史一次性全补掉；压不到阈值以下时也不会卡死，
+  见 [重新武装的判据](#重新武装的判据v070-改)。
 - **不是累计用量判据**。累计量只增不减，会把「每花掉 N token 压一次」变成硬配额；
   上下文长度会随压缩回落，天然自限。早期版本用累计量，已在真实会话上出过事故，
   见 [已修复的缺陷](#已修复的缺陷累计用量版本在每个回合补压历史台阶)。
@@ -21,6 +23,10 @@
 - 声明 schema 用的 schemastery 走**动态解析**（0.5.0 起 ESM 优先、CJS 兜底）：解析失败时降级为
   「无 schema、无参数入口」并在日志里写明原因，而不是像 0.4.0 那样静默降级——
   见 [schema 缺失时的退化](#schema-缺失时的退化)。
+- **自带设置页 tab（0.6.0 起）**：设置 → 内置插件 → 「上下文压缩」，一页搞定调参与看收益，
+  不用改 YAML、不重启进程。见 [设置页](#设置页参数--历史收益)。
+- **历史收益统计（0.6.0 起）**：聚合全 profile 历史会话里的 `compaction` 事件，算出真正省下多少
+  token，Host 侧缓存、增量更新。见 [历史收益统计](#历史收益统计)。
 
 ## 与内置 compaction-basic 的关系
 
@@ -102,11 +108,91 @@ CJS 一路失败 → `Config` 是 `undefined` → Loader 状态 `absent` → **G
 还要求 `Schema[Symbol.for('schemastery')] === true`、`type` 是字符串、`meta` 是对象 —— schemastery
 3.18.4 的 `z.object({...})` 都满足（`test/schema-resolution.mjs` 把这三点都钉住了）。
 
+## 设置页：参数 + 历史收益
+
+装好重启一次后，**设置 → 内置插件** 里会多出一个 tab「上下文压缩」（`order: 20`，排在
+`dsh-market` 前面）。一页两张卡：
+
+| 卡片 | 内容 | 数据来源 |
+|---|---|---|
+| 参数 | 7 个可改字段 + 2 个只读挂载点开关 | 宿主 `settings.configure` 的 volatile 表单（`configForms` 客户端服务） |
+| 历史收益 | 4 个汇总数字 + 2 张表 | 宿主 `GET /api/step-compact/stats` |
+
+**为什么自带 tab 而不是让自动页画**：自动生成的 schema 页只能画 `Config` 里的字段，画不出统计；
+同一个插件若既留着自动页、又加自带页，「内置插件」里就会出现两份同一个插件。所以 `apply` 里登记
+`settings.configure({ auto: false }, ctx.fiber)`（`index.js:486`）关掉自动页，页面数量恰好为一。
+owner 传的是**父级** `ctx.fiber`：presentation 记在插件实例上，传子作用域（`ctx.inject(['settings'], …)`
+里那个 `sctx.fiber`）会在子作用域卸载时一起失效，官方几个自带页的插件都是这么传的。
+
+可改字段就是上表里标了 `.volatile()` 的 7 个键。**保存走与自动页完全相同的入口**：客户端
+`configForms.get('step-compact')` → `mutate([{op:'set'|'unset', path:[键], value}], revision)`，
+写入的是 `user` 层，namespace 就是 `step-compact`。所以：
+
+- 存完 **立即生效，不重载插件行**（volatile 引用被就地改写，插件每次用都 `.get()` 读当前值）；
+- 清空输入框 = 写 `unset`，回落到补丁层与 `DEFAULT_CONFIG`，**不会**把你的「没改」固化成一份覆盖；
+- revision 过期（例如同一秒里别处也改了）时 `mutate` 返回 `false` 而不是抛异常，卡片会显示
+  「宿主拒绝了这次写入」，刷新页面重存即可；
+- `retainTokens` 超过阈值一半：装载期会直接报错不给存，但热改路径没法再抛，运行期**钳到一半并
+  告警一次**，卡片在越界时预先给出提示行（`保留尾巴 … 超过阈值 … 的一半`）。
+
+**两个挂载点开关是只读的**（`hookPreStep` / `hookTurnStopping`）：它们决定挂不挂钩子、必须在
+`apply` 里执行，所以故意不标 volatile；宿主 `write` 会以
+`Config field "hookPreStep" is not volatile` 拒绝写入，自动页里也不会出现这两个字段。改它们请动
+profile 的 `cordis.patch.yml` 里 `step-compact` 那一行（触发该行重载，同样不用重启进程）。卡片上
+按只读样式列出当前值与改法。
+
+`ctx.inject(['settings'], …)` 是**可选**依赖：拿不到 `settings` 服务的 profile（headless / sdk）
+里这半段根本不执行，插件行为不变、也不会因此起不来。
+
+## 历史收益统计
+
+「这个插件到底省了多少」不看日志猜：聚合**全 profile 所有历史会话**里已落盘的 `compaction` 事件。
+
+口径（`lib/stats.js:368-397` 的 `foldCompactionEvents`）：
+
+| 展示项 | 取值 | 说明 |
+|---|---|---|
+| 已省下的 token | `compaction/summary.shadowedTokenCount` 求和 | 被换成摘要、**真的从上下文里消失**的量 |
+| 受影响会话 | 有成功压缩的会话数 | 同一会话压多次只算一个 |
+| 手动 / 自动 | `summary.turn === null` 记手动，否则自动 | 手动即 `/compact` |
+| 工具结果裁剪 | `compaction/prune` 的裁剪量求和 | 与整段压缩分开统计（次数记「工具结果裁剪」） |
+| 压缩次数 / 失败数 | `summary` 计数 / `end.error` 计数 | 失败也计入 `attempts`，看的是成功率 |
+
+`usage.totalTokens`（摘要那次调用花掉的 token）只作为成本记录，**不算收益**，不展示成「省下」。
+只折叠事件元数据，不碰 `summary` / `rawOutput` 正文——历史日志里那些字段可能有几十 MB。
+
+**代价与缓存**：枚举 + 解压全部历史日志是本插件最贵的操作（本机约 1600 份日志 / 2.2 GB 解压量）。
+所以第一次扫描的结果落在 `$DSH_HOME/storages/step-compact-stats.json`
+（`lib/stats.js:48-50`，跟随 `DSH_HOME`），之后按每个会话日志的 `revision` **增量更新**，没变过的
+会话直接跳过。实测第二次请求 0.04s（缓存命中）vs 首轮 0.2s（6 份日志）：
+
+- **首屏最多等 2.5 秒**（`DEFAULT_WAIT_MS`）拿真实数字；等不到就先回当前进度
+  （`scan.running: true` + `已读 N / 共 M`），前端每 2 秒续拉一次直到这一轮收工；
+- 单轮扫描有 45 秒预算（`SCAN_MAX_MS`），超预算就带 `done: false` + `backlog: N` 收工；
+  先扫 8 MB 以下的小日志（并发 2），预算还有富余才动大日志（并发 1），
+  每读完一个会话 `setImmediate` 让出一次事件循环，别把 2 秒的轮询请求卡住；
+- **续扫有冷却**：这一轮没扫完就记 `cooldownUntil`（预算用尽歇 10 分钟
+  `SCAN_COOLDOWN_MS`，否则至少歇 2 分钟 `SCAN_COOLDOWN_MIN_MS`），冷却期内 `stale()` 一律 false。
+  这是 0.6.1 修的缺陷——旧实现拿「上一轮 complete」当判据，而 1855 个会话的机器上一轮永远扫不完，
+  于是每次轮询都触发重扫，实测把 Host CPU 钉在 ~3 核；
+- `generatedAt` 只在整份库存都扫完的那一轮刷新；没扫完时界面显示「已扫 N 个会话，还剩 M 个待读」，
+  不把半份数据当新鲜数据；
+- 缓存 5 分钟过期（`SCAN_FRESH_MS`），过期或有 `?refresh=1` 时重扫；
+- **单个坏日志不拖垮整份统计**：读失败的会话计入 `scan.failed` 并在 `scan.lastError` 写明原因，
+  其余照常折叠（`test/stats.mjs` 用一条 zstd 损坏的日志钉住了这个行为）；
+- 已删除的会话会从缓存里摘掉，总量只减不残留。
+
+数据通道是 `connection.fetch` 上的一条 `GET /api/step-compact/stats` 路由
+（`index.js:453-479`，`ctx.inject(['connection'], …)` + `ctx.effect` 带 disposer，重复注册会抛）。
+`/api` 载体本身已经做了 Host/Origin 与浏览器认证（非 owner peer 直接 403），所以处理器不再自己写
+信任栅栏。浏览器侧 `fetch` 自动带 cookie，客户端不用自己拼凭据。拿不到 `connection` 服务时页面显示
+「统计接口不可用」，参数卡片照常可用。
+
 ## 安装
 
 ```bash
 # 正式部署：打进 tarball 安装（profile 的 node_modules 里能解析到 schemastery → schema 生效）
-dsh plugin --profile web add file:/path/to/dsh-step-compact-0.5.0.tgz
+dsh plugin --profile web add file:/path/to/dsh-step-compact-0.6.0.tgz
 
 # 开发机：软链源码（没有 node_modules → schema 退化为 absent，行为不变）
 dsh plugin --profile web add link:/path/to/dsh-step-compact
@@ -228,18 +314,34 @@ running，此时提交的新消息按上游语义进队列条（与「agent 正�
 
 1. `tokens = ctx.tokenMeter.measure(session).totalTokens`（缺 tokenMeter 时退回
    `contextPressure.projectedTokens / pressureTokens / surfaceTokens`）。
-2. `tokens < compactAtTokens` → 标记「已武装」并**清掉节流戳**（这样回落再涨上来算一次
-   新的跨越），直接返回。
-3. `tokens >= compactAtTokens`：
-   - 未武装（上次压过还没回落）→ 返回，不动手；
+2. `tokens < rearmAt` → 标记「已武装」并**清掉节流戳**（这样涨上来算一次新的跨越），
+   直接返回。`rearmAt` 见下面「重新武装的判据」。
+3. `tokens >= rearmAt`：
+   - 未武装（上次压过还没涨够一个周期）→ 返回，不动手；
    - 距上次尝试不足 `minIntervalMs` → 返回（只节流「压不动」的空转）；
    - 否则自选区间（见上一节）调 `compactRegion`，失败则退 `compactIfNeeded`：
-     - 成功 → **解除武装**，等回落；日志
+     - 成功 → **解除武装**，记下压缩后的长度作为新基准；日志
        `[pre-step] context=… reached … → condensed start-end`；
      - 返回 `null`（区间为空：表面全在保留尾巴里）→ 保持武装，节流后重试；
      - 抛 `summary is not smaller than the shadowed content` → 视为「表面还太小」，
-       **解除武装**，等回落再重新武装，避免每步空转一次注定失败的摘要调用；
+       **解除武装**并记下基准，等长度再涨一个压缩周期后重新武装，
+       避免每步空转一次注定失败的摘要调用；
      - 其它异常（网络、摘要模型不可用…）→ 保持武装，节流后重试。
+
+### 重新武装的判据（v0.7.0 改）
+
+判据不是「回落到 `compactAtTokens` 以下」，而是「相比上次压完又涨了一个压缩周期」：
+
+```
+cycle   = max(compactAtTokens - retainTokens, ceil(compactAtTokens * 0.1), 1)
+rearmAt = max(compactAtTokens, baseline + cycle)      # baseline = 上次压完观测到的长度
+```
+
+旧判据在「压缩压不到阈值以下」时是死锁。2026-11-27 实测一个长会话 369 次采样，
+上下文长度稳定在 124k–325k，`compactAtTokens=80000` 永远够不着：压缩成功一次之后
+`armed` 置 false，重新武装只等 `tokens < 80000` 这个永不成立的条件，于是之后每一步都在
+武装检查处直接返回，该会话最后一次真正压缩停在 11-27 02:06:46。压缩引擎本身没问题，
+是门槛设错了。新判据把「压完之后的实际长度」当基准，保证压不动时也按压缩周期重复尝试。
 
 日志前缀 `[step-compact]`，方括号里是触发它的钩子（`pre-step` / `turn-stopping`），用
 `dsh web` 的终端观察——调参时先看这两者的比例，判断是不是真的在回合内拦住了。
@@ -265,7 +367,7 @@ running，此时提交的新消息按上游语义进队列条（与「agent 正�
 （`dsh-compaction-basic/lib/index.js:15`、`:111`），而同一时刻
 `contextPressure.pressureTokens` 只有 54 005。
 
-结论：**改用上下文长度判据**（`compactAtTokens` + 回落重新武装），并且不再有任何
+结论：**改用上下文长度判据**（`compactAtTokens` + 按周期重新武装），并且不再有任何
 「历史台阶」需要补——阈值比较的是瞬时长度，不是只增不减的累计量。
 
 ## 已知限制
@@ -273,7 +375,7 @@ running，此时提交的新消息按上游语义进队列条（与「agent 正�
 - **表面太小压不动**：会话刚开始时，固定 envelope（系统提示 + 工具 schema + skill）就值
   好几 K token，而可压缩的对话表面还很小；摘要本身还有约 600–700 token 的固定框架开销，
   所以引擎会以 `summary is not smaller than the shadowed content` 拒绝。本插件此时解除武装、
-  等上下文回落再重新武装；配合 `minIntervalMs` 不会退化成每步一次失败调用（步级检查会让
+  等长度再涨一个周期后重新武装；配合 `minIntervalMs` 不会退化成每步一次失败调用（步级检查会让
   这个分支的命中次数变多，日志里能直接看到）。
 - **保留尾巴有下界**：剪切点不能落在工具结果上，所以「assistant 工具调用 + 它的结果」这个对
   永远不会被拆开。若此刻可压内容只有这一个对，`selectCompactRange` 返回 `null`、本步不压。
@@ -283,15 +385,16 @@ running，此时提交的新消息按上游语义进队列条（与「agent 正�
 - **压缩会作废 prompt 前缀缓存**：表面被 checkpoint 替换后，之前的 prefix cache 不再命中，
   每次压缩都要重建一次。所以 `retainTokens` 不要为了「少重读」调到很小——压得越勤，重建越多。
 - **阈值比较的是瞬时长度**：上下文在阈值附近来回时，理论上可能连续跨越两次（压完没降下去
-  就再压）。实际不会——压缩成功必然让长度掉一大截，正好触发「回落重新武装」分支。
-- **状态不跨进程重启**：`armed`/节流戳记在内存（按 `session.id`）。重启后按当前的上下文
-  长度重新判断，不需要任何基线对齐。
-- **长上下文不回落就一直不压**：如果表面大到压不动（引擎返回 `null`），插件只按
-  `minIntervalMs` 重试；真正的兜底仍由内置的 80% 窗口路径承担。
+  就再压）。实际不会——压缩成功会让长度掉一截，基准随之下降，重新武装的门槛也一起下移。
+- **状态不跨进程重启**：`armed`/基准/节流戳都记在内存（按 `session.id`）。重启后按当前的
+  上下文长度重新判断，基准为空时退回「只用 `compactAtTokens`」，不需要任何基线对齐。
+- **压不动时空转有节流**：如果表面大到压不动（引擎返回 `null` 或 `too early`），插件按
+  `minIntervalMs` 节流重试，每个压缩周期（基准 + cycle）才试一次，不会每步都调摘要模型；
+  真正的兜底仍由内置的 80% 窗口路径承担。
 - **压完仍可能停在阈值之上**：`retainTokens ≤ compactAtTokens / 2` 保证的是「保留尾巴 + 摘要」
-  落回阈值以下，没有覆盖 system envelope（本机约 21K）特别大的情况。真发生时的表现是会话解除
-  武装后不再压缩（有日志：先 `→ condensed`，之后长时间不再出现 `compacting`），不会再报错——
-  判断方法就是看启动行里的阈值是否比 envelope + `retainTokens` 大得不够。
+  落回阈值以下，没有覆盖 system envelope（本机约 21K）特别大的情况。这种会话会按基准 +
+  周期继续压（v0.7.0 起的判据不再要求回落到阈值以下），日志里 `reached` 后面的括号会显示
+  `(baseline … + cycle …)`，可以据此确认门槛是不是在跟着实际长度走。
 - **`tooEarlyPattern` 绑引擎文案**：引擎抛的是裸 `Error`、没有错误码，只能按消息里的子串认。
   上游改措辞后这个特判失效，退化成「每次都当真实失败告警并保持武装」——不致命，改配置里的正则
   即可，无需改代码。
@@ -305,12 +408,40 @@ running，此时提交的新消息按上游语义进队列条（与「agent 正�
 node test/mock.mjs
 ```
 
-33 条断言，覆盖：system 头不进区间、保留尾巴按 token 累加、剪切点不切工具对、退无可退给
+41 条断言，覆盖：system 头不进区间、保留尾巴按 token 累加、剪切点不切工具对、退无可退给
 `null`、计价表不一致给 `undefined`、有入站消息的步不压、延续步越线即压、压完不连压、
 `compactRegion` 被拒后退回 `compactIfNeeded`、`retainTokens` 超阈值一半时报错、两个钩子可单独
 关闭、`skipInboundSteps: false` 当步就压、`trigger` 透传、自定义/清空 `tooEarlyPattern`、
 `logLevel: silent` 不输出、`.volatile()` 引用对象被解引用且热改立即生效、热改成非法组合时钳制并
 告警。测试用的假 ctx 带 `logger`，所以也顺带固定了「日志走 `ctx.logger` 而不是 `console`」。
+
+### 统计折叠（0.6.0 的历史收益口径）
+
+```
+node test/stats.mjs
+```
+
+48 条断言，每个块各用一个 `mkdtemp` 出来的临时 `$DSH_HOME`，覆盖：`shadowedTokenCount` 求和口径、
+`turn === null` 记手动、`prune` 与整段压缩分开计、按 revision 增量跳过未变日志、空读不清零已有
+折叠、不连续日志整份重扫、坏日志计入失败且不拖垮整份统计、已删除会话从缓存移除、缺持久层服务时
+接口仍返回、路由回 `{ok:true}` 且带 `no-store`、`?refresh=1` 被接受、请求 URL 非法也不炸。
+
+### 浏览器半侧（0.6.0 的设置页）
+
+```
+node test/client.mjs
+```
+
+110 条断言，用手写的迷你 react 宿主（本容器没装 `react` / `react-dom`，`test/mini-react.mjs`
+自带 `jsx` / `jsxs` / `useState` / `useSyncExternalStore` 的等价实现）在**无浏览器**下把整页渲染出来
+并断言文本：tab 注册参数、`toEdits` 的 `set`/`unset` 折算（含分钟 × 60000）、五个格式化函数、
+`wrapController` 的 `mutate → false` 转异常、越界时的钳制提示行、保存后清空草稿、统计接口 500 /
+网络异常 / `scan.running` 轮询续拉 / 刷新按钮打 `?refresh=1`、没有 `configForms` 时降级为只读、
+没有 `slots` 时不注册也不抛。
+
+`test/mock.mjs` 同时钉住了 Host 侧的三件事：路由形状
+`{path, methods:['GET'], requestBody:'buffered'}`、`settings.configure` 只以 `{auto:false}` 和
+**父级** fiber 调用一次、dispose 时路由与 presentation 都被摘掉。
 
 ### schema 解析路径的回归（0.4.0 那个「没有参数入口」的故障）
 
@@ -376,15 +507,15 @@ for (const k of Object.keys(Config.dict)) console.log(k, Config.dict[k].meta?.vo
 ```bash
 H=/tmp/sc-home
 rm -rf "$H"; mkdir -p "$H/profiles/headless/node_modules"
-npm pack                                    # → dsh-step-compact-0.5.0.tgz
-tar -xzf dsh-step-compact-0.5.0.tgz
+npm pack                                    # → dsh-step-compact-0.6.0.tgz
+tar -xzf dsh-step-compact-0.6.0.tgz
 mv package "$H/profiles/headless/node_modules/dsh-step-compact"
 mkdir -p "$H/profiles/headless/node_modules/@deepseek-ai"
 ln -s /dsh-home/profiles/web/node_modules/@deepseek-ai/schemastery \
       "$H/profiles/headless/node_modules/@deepseek-ai/schemastery"
 cat > "$H/profiles/headless/package.json" <<'JSON'
 { "name": "dsh-profile-headless", "private": true,
-  "dependencies": { "dsh-step-compact": "file:/path/to/dsh-step-compact-0.5.0.tgz" },
+  "dependencies": { "dsh-step-compact": "file:/path/to/dsh-step-compact-0.6.0.tgz" },
   "dsh": { "profile": { "bundles": [ "@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless", "dsh-step-compact" ] } } }
 JSON
 # 只做 config 覆盖，挂载行由包内 cordis.patch.yml 的 insert 声明（两层都 insert 会 boot 失败）
@@ -428,6 +559,46 @@ preset 作用域路径，两条都在代码里。
 
 注意 `headless` 在凭据缺失时会停在 `dsh: MISSING_CREDENTIAL: …` 并且**不打印任何插件 info 日志**
 （那一步还没到 agent 循环），此时只能靠 `--dump-config` 与上面的 ValidationError 判定装载是否正常。
+
+### 设置页与统计接口的端到端冒烟（隔离 `$DSH_HOME`）
+
+上面那套 `headless` 装法验证不了浏览器半侧（headless profile 里没有 `slots` / `connection`）。
+0.6.0 的做法是把插件**原样复制**进一份 web profile 沙箱，起 `dsh web`：
+
+```bash
+SB=/tmp/sc-web-home
+cp -a /dsh-home/profiles/web "$SB/profiles/web"      # 含 .npmrc / pnpm-workspace.yaml / pnpm-lock.yaml
+# 把仓库里的 index.js client.js package.json cordis.patch.yml lib/ 覆盖进
+#   "$SB/profiles/web/node_modules/dsh-step-compact/"
+DSH_HOME="$SB" dsh web --port 3099 --no-open
+```
+
+三处读数（本容器无浏览器自动化，所以只验「宿主装配」与「接口内容」）：
+
+```bash
+# 1) 客户端 bundle 被 boot 清单收下，且排在那两个 inject 包之后
+curl -s -b jar "http://127.0.0.1:3099/" | grep -o '"id":"dsh-step-compact"[^}]*}'
+#   {"id":"dsh-step-compact","url":"plugins/??dsh-step-compact/client.js&rev=…",
+#    "inject":["@deepseek-ai/dsh-client-ui-settings-plugins","@deepseek-ai/dsh-client-ui-settings"]}
+
+# 2) 统计接口真的挂在 connection.fetch 上（浏览器 cookie 由 /api 载体自己认）
+curl -s -b jar "http://127.0.0.1:3099/api/step-compact/stats" | jq .totals
+
+# 3) 设置页的 tab（宿主侧 inspect，不需要浏览器）
+#    cordis_inspect_query platform=client provider=Slots method=listSubTree root=settings.plugins.tab
+```
+
+实测（沙箱里放 6 份真实历史日志、其中 5 份有压缩记录）：
+
+```json
+{"compactions":6,"attempts":6,"failures":0,"manual":0,"automatic":6,
+ "tokensSaved":244612,"tokensPruned":0,"prunes":0,"summaryTokens":489552,
+ "sessionsAffected":5,"sessionsScanned":6,"lastAt":1795012493309,"averageTokensSaved":40769}
+```
+
+首轮 `?refresh=1` 读 6 份日志 0.21s，第二次 0.04s（revision 命中、全部跳过）。
+serve 出去的 bundle 与源文件逐字节相同，只多一行 `sourceMappingURL` 注释——这也是判断
+「客户端代码真的被服务了」而不是「读了旧文件的缓存」的最短证据。
 
 ## 卸载
 

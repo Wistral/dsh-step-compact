@@ -24,6 +24,7 @@
  */
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
+import { createStatsCollector } from './lib/stats.js'
 
 export const name = 'step-compact'
 
@@ -50,6 +51,13 @@ const DEFAULT_CONFIG = Object.freeze({
 const CONFIG_KEYS = Object.keys(DEFAULT_CONFIG)
 const LOG_LEVEL = Object.freeze({ silent: 0, warn: 1, info: 2 })
 const TRIGGERS = Object.freeze(['context-overflow', 'pressure'])
+
+/**
+ * 历史收益统计的 GET 端点。挂在 `connection.fetch` 上——`/api/*` 这个前缀载体自带
+ * Host/Origin 校验和浏览器认证，非 owner 的 peer 直接 403，所以这里不用再自己写
+ * 信任栅栏。段名必须符合 `ENDPOINT_SEGMENT_PATTERN`（字母数字 `_$.-`）。
+ */
+const STATS_ROUTE = '/api/step-compact/stats'
 
 /** cosmokit 的 volatile 引用协议（`Symbol.for`，跨 ESM/CJS 副本稳定）。 */
 const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
@@ -283,6 +291,10 @@ export function apply(ctx, rawConfig) {
 
 	/** session.id → 是否处于「已回落到阈值以下」的待触发状态；false = 已压过，等回落。 */
 	const armed = new Map()
+	/** session.id → 上次压成功后的上下文长度基准（见 maybeCompact 里的重新武装规则）。 */
+	const baseline = new Map()
+	/** session.id → 刚压成功、还没观测过压缩后的长度（下一次观测就是基准）。 */
+	const needsBaseline = new Set()
 	/** session.id → 上次尝试压缩的时间戳，用于节流空转。 */
 	const lastAttempt = new Map()
 	/** session.id → 压缩进行中，避免重入（步级钩子理论上串行，防御性保留）。 */
@@ -360,10 +372,25 @@ export function apply(ctx, rawConfig) {
 		const minInterval = setting('minIntervalMs')
 		const { tokens, source } = contextLength(session)
 		if (tokens === undefined) return
-		// 回落到阈值以下 → 重新武装；只有「从阈值下方涨上来」的那一次才触发。
-		if (tokens < compactAt) {
+		// 刚压完的第一次观测：以此刻长度为基准（压缩后表面 ≈ system + 摘要 + 保留尾巴）。
+		if (needsBaseline.delete(session.id)) baseline.set(session.id, tokens)
+
+		// 重新武装的判据不是「回落到 compactAt 以下」，而是「相比上次压完又涨了一个压缩周期」。
+		//
+		// 旧实现要求 tokens < compactAt 才重新武装，这在压缩不可能把表面压到阈值以下时是死锁：
+		// 2026-11-27 实测一个长会话 369 次采样，上下文长度稳定在 124k–325k，
+		// compactAtTokens=80000 永远够不着，armed 停在 false，之后每一步都在 :379 直接返回，
+		// 该会话最后一次真正压缩停在 11-27 02:06。压缩本身没坏，是「武装」的门槛设错了。
+		//
+		// 新判据：压完记下当时的长度 B，等长度涨到 max(compactAt, B + 一个压缩周期) 再压一次。
+		// 一个压缩周期 = compactAt 与 retainTokens 的差（即「压完之后距离阈值还能涨多少」），
+		// 用它当步长，压不动的情况下压缩频次与「压得动」时同量级，不会退化成每步一次。
+		const base = baseline.get(session.id)
+		const cycle = Math.max(compactAt - setting('retainTokens'), Math.ceil(compactAt * 0.1), 1)
+		const rearmAt = base === undefined ? compactAt : Math.max(compactAt, base + cycle)
+		if (tokens < rearmAt) {
 			armed.set(session.id, true)
-			// 重新武装时清掉节流戳：上一次压缩过后又回落再涨上来，是一次新的跨越，
+			// 重新武装时清掉节流戳：上一次压缩过后又涨上来了，是一次新的跨越，
 			// 不该被「距离上次尝试不足 minIntervalMs」压掉。
 			lastAttempt.delete(session.id)
 			return
@@ -375,16 +402,19 @@ export function apply(ctx, rawConfig) {
 
 		inFlight.add(session.id)
 		try {
-			log(`session ${session.id}: [${where}] context=${tokens} (${source}) >= ${compactAt}; compacting`)
+			log(`session ${session.id}: [${where}] context=${tokens} (${source}) >= ${rearmAt}${base === undefined ? '' : ` (baseline ${base} + cycle ${cycle})`}; compacting`)
 			const result = await compact(agent, signal)
 			if (result === null || result === undefined) {
 				// 此刻没有可缩减的段落（表面太小、或全在保留尾巴里）。保持武装，
 				// 但由 minIntervalMs 节流，等表面长大后重试。
-				log(`session ${session.id}: [${where}] context ${tokens} reached ${compactAt}, nothing condensable yet (retry after ${minInterval}ms)`)
+				log(`session ${session.id}: [${where}] context ${tokens} reached ${rearmAt}, nothing condensable yet (retry after ${minInterval}ms)`)
 			} else {
 				armed.set(session.id, false)
+				// 基准在「压缩后的第一次观测」时才记录：这里的 tokens 是压缩前的长度，
+				// 用它当基准会让下一次判据立刻满足，等于把重新武装作废。
+				needsBaseline.add(session.id)
 				const range = result.shadowedRange
-				log(`session ${session.id}: [${where}] context ${tokens} reached ${compactAt} → condensed ${range === undefined ? '?' : `${range.start}-${range.end}`}`)
+				log(`session ${session.id}: [${where}] context ${tokens} reached ${rearmAt} → condensed ${range === undefined ? '?' : `${range.start}-${range.end}`}`)
 			}
 		} catch (error) {
 			const message = error?.message ?? String(error)
@@ -392,8 +422,9 @@ export function apply(ctx, rawConfig) {
 				log(`session ${session.id}: [${where}] compaction at context ${tokens} cancelled`)
 			} else if (isTooEarly(message)) {
 				// 引擎嫌摘要不比被遮蔽内容小（表面太小）。这不是错误，只是时机偏早：
-				// 标记为已压、等上下文回落再重新武装，避免每步空转一次摘要调用。
+				// 标记为已压，等长度再涨一个压缩周期后重新武装，避免每步空转一次摘要调用。
 				armed.set(session.id, false)
+				needsBaseline.add(session.id)
 				log(`session ${session.id}: [${where}] context ${tokens} too early for the current surface (${message})`)
 			} else {
 				// 真实失败（网络、摘要模型不可用等）：保持武装，节流后重试。
@@ -442,8 +473,45 @@ export function apply(ctx, rawConfig) {
 		})
 	}
 
+	ctx.effect(() => {
+		// 统计收集器**不在装载时**扫历史：全量扫描是上千个 zstd 日志 / 数 GB 解压，
+		// 让它跟启动抢 CPU 只会把每个会话的首个请求拖慢。第一次有人真的打开设置页
+		// （命中统计路由）时才起一轮，之后靠 `revision` 增量 + 缓存文件，几乎零成本。
+		const stats = createStatsCollector({
+			persistence: () => ctx.get('sessionPersistence'),
+			log,
+			warn,
+		})
+		const scope = ctx.inject(['connection'], (cctx) =>
+			cctx.effect(
+				() =>
+					cctx.connection.fetch.register({
+						path: STATS_ROUTE,
+						methods: ['GET'],
+						requestBody: 'buffered',
+						fetch: (request) => stats.handle(request),
+					}),
+				'step-compact: 历史收益统计路由',
+			),
+		)
+		return () => {
+			// route 的 disposer 是 async 的，兜住 rejection：关插件不该因为清理失败而报错。
+			Promise.resolve(scope.dispose()).catch(() => {})
+			stats.dispose().catch(() => {})
+		}
+	})
+
+	// 设置页入口：本插件自带一个 tab（参数 + 历史收益），所以关掉自动生成的 schema 页，
+	// 否则同一个插件会在「内置插件」里出现两次。`auto: false` 只有在插件自己注册了页面时
+	// 才合适——没有自带页面的插件关掉 auto 就等于从设置页消失。
+	// owner 传父级 `ctx.fiber`：presentation 记在插件实例上，用子作用域的 fiber 会随子
+	// 作用域卸载而失效（官方几个插件都是这么传的）。
+	ctx.inject(['settings'], (sctx) => sctx.effect(() => sctx.settings.configure({ auto: false }, ctx.fiber)))
+
 	ctx.effect(() => () => {
 		armed.clear()
+		baseline.clear()
+		needsBaseline.clear()
 		lastAttempt.clear()
 		inFlight.clear()
 	})

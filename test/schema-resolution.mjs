@@ -13,7 +13,7 @@
  *
  * schemastery 从 profile 或 dsh 安装目录里取真实的那一份；都找不到就跳过（不误报失败）。
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, copyFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, copyFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -54,6 +54,10 @@ function makeSandbox({ withSchema, tag }) {
 	const pluginDir = join(dir, 'dsh-step-compact')
 	mkdirSync(join(pluginDir, 'node_modules', '@deepseek-ai'), { recursive: true })
 	copyFileSync(join(root, 'index.js'), join(pluginDir, 'index.js'))
+	// 插件现在有 `lib/` 子模块（历史收益统计），沙箱必须把它一起复制：漏了就会
+	// 在 import 阶段 ERR_MODULE_NOT_FOUND，而不是走到要验的 schema 分支。
+	mkdirSync(join(pluginDir, 'lib'), { recursive: true })
+	for (const name of readdirSync(join(root, 'lib'))) copyFileSync(join(root, 'lib', name), join(pluginDir, 'lib', name))
 	writeFileSync(join(pluginDir, 'package.json'), JSON.stringify({ name: 'dsh-step-compact', type: 'module', main: 'index.js' }))
 	if (withSchema) symlinkSync(realSchemastery, join(pluginDir, 'node_modules', '@deepseek-ai', 'schemastery'), 'dir')
 	return { pluginDir, url: pathToFileURL(join(pluginDir, 'index.js')).href }

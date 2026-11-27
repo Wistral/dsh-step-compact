@@ -1,6 +1,16 @@
 // 逻辑回归：假 ctx + 假引擎，不起 DSH 进程。
 //   node test/mock.mjs
-import { apply, selectCompactRange } from '../index.js'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+// 统计收集器会把折叠缓存写进 `$DSH_HOME/storages/`，而它是在 `apply` 里按当时的
+// 环境变量定位的。测试里把它指到临时目录，免得跑一次单元测试就往真实 home 里拉一份
+// 可能已经过期的缓存（下次线上首屏就会拿着一份假数据）。
+const sandboxHome = mkdtempSync(join(tmpdir(), 'step-compact-mock-'))
+process.env.DSH_HOME = sandboxHome
+
+const { apply, selectCompactRange } = await import('../index.js')
 
 let failures = 0
 const check = (name, ok, detail = '') => {
@@ -55,12 +65,51 @@ const volatileRef = (value) => {
 	return { get: () => current, [WRITE]: (next) => { current = next } }
 }
 
-/** 收集日志的假 ctx（有 logger 时插件应走 ctx.logger，而不是 console）。 */
-function makeCtx({ handlers, calls, logs, warns, meter, engine, projections }) {
+/**
+ * 收集日志的假 ctx（有 logger 时插件应走 ctx.logger，而不是 console）。
+ *
+ * `inject` / `effect` 是对 cordis 的最小拟真：依赖齐了才调回调（真 ctx 里缺依赖的子
+ * 作用域**根本不会启动**），`effect` 的清理函数按注册逆序跑。这样「装路由 + 关插件时
+ * 注销路由」这条路径才有东西可断言。
+ */
+function makeCtx({ handlers, calls, logs, warns, meter, engine, projections, services = {} }) {
+	const store = {
+		tokenMeter: meter,
+		agentPresets: { serviceFor: () => engine },
+		...services,
+	}
+	const disposers = []
+	const children = []
+	const inject = (names, callback) => {
+		const missing = names.filter((name) => store[name] === undefined)
+		if (missing.length > 0) return { dispose: () => Promise.resolve(), missing }
+		const scope = { effect: (execute) => {
+			const result = execute()
+			if (typeof result === 'function') disposers.push(result)
+		} }
+		for (const name of names) scope[name] = store[name]
+		const fiber = {
+			dispose: async () => {
+				while (disposers.length > 0) await disposers.pop()()
+			},
+			missing,
+		}
+		callback(scope)
+		children.push(fiber)
+		return fiber
+	}
 	return {
-		get: (name) => (name === 'tokenMeter' ? meter : name === 'agentPresets' ? { serviceFor: () => engine } : undefined),
+		get: (name) => store[name],
 		on: (event, handler) => handlers.set(event, handler),
-		effect: () => {},
+		effect: (execute) => {
+			const result = execute()
+			if (typeof result === 'function') disposers.push(result)
+		},
+		/** 模拟插件被卸载：逆序跑所有清理函数。 */
+		dispose: async () => {
+			while (disposers.length > 0) await disposers.pop()()
+		},
+		children,
 		logger: {
 			info: (...args) => logs.push(args.join(' ')),
 			// 仓库工作区是 `link:` 形态、没有 node_modules，schemastery 必然解析不到，这条降级
@@ -72,10 +121,11 @@ function makeCtx({ handlers, calls, logs, warns, meter, engine, projections }) {
 			},
 		},
 		sessionProjections: projections ?? { snapshot: () => ({ values: {} }) },
+		inject,
 	}
 }
 
-function makeWorld({ compactAtTokens = 100000, retainTokens = 40000, minIntervalMs = 0, engineReturns = () => ({ shadowedRange: { start: 2, end: 9 } }), ...config } = {}) {
+function makeWorld({ compactAtTokens = 100000, retainTokens = 40000, minIntervalMs = 0, engineReturns = () => ({ shadowedRange: { start: 2, end: 9 } }), services = {}, ...config } = {}) {
 	const handlers = new Map()
 	const calls = []
 	const logs = []
@@ -116,7 +166,7 @@ function makeWorld({ compactAtTokens = 100000, retainTokens = 40000, minInterval
 			return engineReturns()
 		},
 	}
-	const ctx = makeCtx({ handlers, calls, logs, warns, meter, engine })
+	const ctx = makeCtx({ handlers, calls, logs, warns, meter, engine, services })
 	apply(ctx, { compactAtTokens, retainTokens, minIntervalMs, ...config })
 	const agent = { session }
 	// 上下文只由“新节点”增长，压缩后 surface 被裁剪
@@ -184,7 +234,7 @@ function makeWorld({ compactAtTokens = 100000, retainTokens = 40000, minInterval
 
 // ── 4. 配置校验 ────────────────────────────────────────────────────────────
 {
-	const bare = () => ({ get: () => undefined, on: () => {}, effect: () => {}, sessionProjections: { snapshot: () => ({ values: {} }) } })
+	const bare = () => ({ get: () => undefined, on: () => {}, effect: () => {}, inject: () => ({ dispose: () => Promise.resolve() }), sessionProjections: { snapshot: () => ({ values: {} }) } })
 	const bad = (cfg) => {
 		try {
 			apply(bare(), cfg)
@@ -308,7 +358,7 @@ function makeWorld({ compactAtTokens = 100000, retainTokens = 40000, minInterval
 
 {
 	// 非法组合在装载时仍然直接报错（schema 管不了跨字段关系）
-	const bare = () => ({ get: () => undefined, on: () => {}, effect: () => {}, sessionProjections: { snapshot: () => ({ values: {} }) } })
+	const bare = () => ({ get: () => undefined, on: () => {}, effect: () => {}, inject: () => ({ dispose: () => Promise.resolve() }), sessionProjections: { snapshot: () => ({ values: {} }) } })
 	let threw = false
 	try {
 		apply(bare(), { compactAtTokens: volatileRef(100000), retainTokens: volatileRef(60000) })
@@ -318,5 +368,132 @@ function makeWorld({ compactAtTokens = 100000, retainTokens = 40000, minInterval
 	check('引用字段的非法组合装载时被拒', threw)
 }
 
+// ── 6. 设置页与历史统计的接线 ──────────────────────────────────────────────
+{
+	const routes = []
+	const configured = []
+	const ctx = makeCtx({
+		handlers: new Map(),
+		calls: [],
+		logs: [],
+		warns: [],
+		meter: { measure: () => ({ totalTokens: 0, nodes: [] }) },
+		engine: {},
+		services: {
+			connection: {
+				fetch: {
+					register: (route) => {
+						routes.push(route)
+						return () => {
+							const index = routes.indexOf(route)
+							if (index >= 0) routes.splice(index, 1)
+						}
+					},
+				},
+			},
+			settings: {
+				configure: (presentation, owner) => {
+					configured.push({ presentation, owner })
+					return () => {
+						configured.pop()
+					}
+				},
+			},
+		},
+	})
+	ctx.fiber = { marker: 'parent-fiber' }
+	apply(ctx, { compactAtTokens: 100000, retainTokens: 40000, minIntervalMs: 0 })
+	check('有 connection 服务时注册统计数据路由', routes.length === 1 && routes[0].path === '/api/step-compact/stats', JSON.stringify(routes.map((r) => r.path)))
+	check(
+		'统计路由只接 GET / 缓冲请求体（只读接口）',
+		routes[0]?.methods?.join(',') === 'GET' && routes[0]?.requestBody === 'buffered',
+		JSON.stringify(routes[0] && { methods: routes[0].methods, requestBody: routes[0].requestBody }),
+	)
+	check('关掉自动 schema 页（自带设置 tab 只占一个入口）', configured.length === 1 && configured[0].presentation?.auto === false, JSON.stringify(configured.map((c) => c.presentation)))
+	check('presentation 记在父级 fiber 上（子作用域卸载不带走它）', configured[0]?.owner === ctx.fiber, JSON.stringify(configured[0]?.owner))
+	const handler = routes[0]?.fetch
+	const response = handler === undefined ? undefined : await handler(new Request('http://127.0.0.1/api/step-compact/stats'))
+	const body = response === undefined ? undefined : await response.json()
+	check('统计路由在无持久层时也回 200 + 空统计（不报错）', response?.status === 200 && body?.ok === true && body?.totals?.compactions === 0, JSON.stringify({ status: response?.status, ok: body?.ok, totals: body?.totals }))
+	await ctx.dispose()
+	check('卸载插件时注销统计路由与设置页', routes.length === 0 && configured.length === 0, JSON.stringify({ routes: routes.length, configured: configured.length }))
+}
+
+{
+	// headless / sdk profile 里没有 connection、settings：插件必须照常装载，只是没有 UI 和路由
+	const bare = makeCtx({
+		handlers: new Map(),
+		calls: [],
+		logs: [],
+		warns: [],
+		meter: { measure: () => ({ totalTokens: 0, nodes: [] }) },
+		engine: {},
+	})
+	let threw = null
+	try {
+		apply(bare, { compactAtTokens: 100000, retainTokens: 40000, minIntervalMs: 0 })
+	} catch (error) {
+		threw = error
+	}
+	check('缺 connection / settings 时照常装载（headless profile）', threw === null, String(threw))
+	check('缺服务时不留下半启动的子作用域', bare.children.length === 0, JSON.stringify(bare.children.length))
+	await bare.dispose()
+}
+
+// ── 8. 压不动的会话不能卡死：基准 + 压缩周期重新武装 ─────────────────────────
+//
+// 2026-11-27 现场：一个长会话 369 次采样，上下文长度稳定在 124k–325k，
+// compactAtTokens=80000 永远够不着。旧判据要求回落到 80000 以下才重新武装，
+// 压缩成功后 armed 停在 false，之后每一步都在武装检查处直接返回 —— 该会话最后一次
+// 真正压缩停在 11-27 02:06:46。这条用例固定住「压不动也会按周期重试」。
+{
+	const handlers = new Map()
+	const calls = []
+	const warns = []
+	// 引擎压得动但压不回阈值以下：只砍掉一半，仍然远在 80000 之上。
+	let total = 300000
+	const meter = { measure: () => ({ totalTokens: total, nodes: [] }) }
+	const engine = {
+		compactRegion: async (start, end) => {
+			calls.push(total)
+			return { shadowedRange: { start: 2, end: 9 } }
+		},
+		compactIfNeeded: async () => {
+			calls.push(total)
+			return { shadowedRange: { start: 2, end: 9 } }
+		},
+	}
+	apply(makeCtx({ handlers, calls, logs: [], warns, meter, engine }), { compactAtTokens: 80000, retainTokens: 20000, minIntervalMs: 0 })
+	const agent = { session: { id: 's8', surface: { nodes: [], replaceGeneration: 0 }, eventAt: () => undefined } }
+	const step = () => handlers.get('agent/pre-step')({ agent, messages: [], signal: undefined }, () => Promise.resolve())
+
+	await step()
+	check('越过阈值压一次', calls.length === 1, JSON.stringify(calls))
+
+	// 长度没掉下去、也没再涨：不该连压。
+	await step()
+	await step()
+	check('压不动、长度不变时不连压', calls.length === 1, JSON.stringify(calls))
+
+	// 涨了一个压缩周期（80000-20000=60000）→ 重试一次。
+	total = 360000
+	await step()
+	check('再涨一个压缩周期后重试', calls.length === 2, JSON.stringify(calls))
+
+	// 周期内的小幅上涨不触发。
+	total = 380000
+	await step()
+	check('周期内的小幅上涨不触发', calls.length === 2, JSON.stringify(calls))
+
+	// 旧判据的反证：若门槛仍等于 compactAtTokens，300000 早已越线，但 armed=false 会让
+	// 上面第二、三次调用永远返回。此处确认 armed 没有卡在 false。
+	// 注意基准是「每次压完之后第一次观测到的长度」，所以 380000 那次也把基准抬到了 380000，
+	// 下一次要涨到 380000+60000=440000 才重试。
+	total = 450000
+	await step()
+	check('门槛跟着基准走，不会卡死在 armed=false', calls.length === 3, JSON.stringify(calls))
+}
+
+rmSync(sandboxHome, { recursive: true, force: true })
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILED`)
 process.exit(failures === 0 ? 0 : 1)
