@@ -1,7 +1,7 @@
 {
 	"name": "dsh-step-compact",
 	"version": "0.7.0",
-	"description": "上下文长度达到阈值（含命中缓存的输入 token）就触发一次上下文压缩的 DSH 插件；步级（agent/pre-step）为主、回合结束兜底，自选压缩区间并保留尾部原文，另带设置页参数表单与历史收益统计。",
+	"description": "上下文长度达到阈值（含命中缓存的输入 token）就触发一次上下文压缩的 DSH 插件；步级（agent/pre-step）为主、回合结束兜底，自选压缩区间并保留尾部原文，换供应商前先压一次历史再上传，另带设置页参数表单与历史收益统计。",
 	"type": "module",
 	"main": "index.js",
 	"exports": {

@@ -46,6 +46,8 @@ const DEFAULT_CONFIG = Object.freeze({
 	skipInboundSteps: true,
 	logLevel: 'info',
 	tooEarlyPattern: 'not smaller than the shadowed',
+	compactOnModelSwitch: true,
+	switchRetainTokens: 8000,
 })
 
 const CONFIG_KEYS = Object.keys(DEFAULT_CONFIG)
@@ -159,6 +161,8 @@ export const Config =
 					skipInboundSteps: z.boolean().default(DEFAULT_CONFIG.skipInboundSteps).volatile(),
 					logLevel: z.union(['silent', 'warn', 'info']).default(DEFAULT_CONFIG.logLevel).volatile(),
 					tooEarlyPattern: z.string().default(DEFAULT_CONFIG.tooEarlyPattern).volatile(),
+					compactOnModelSwitch: z.boolean().default(DEFAULT_CONFIG.compactOnModelSwitch).volatile(),
+					switchRetainTokens: z.number().step(1).min(0).default(DEFAULT_CONFIG.switchRetainTokens).volatile(),
 				})
 				.description('上下文压缩：触发阈值、保留尾巴、挂载点与日志')
 
@@ -177,6 +181,8 @@ function validateConfig(config) {
 	if (!TRIGGERS.includes(config.trigger)) throw new Error(`step-compact: trigger must be one of ${TRIGGERS.join('/')} (got ${String(config.trigger)})`)
 	if (LOG_LEVEL[config.logLevel] === undefined) throw new Error(`step-compact: logLevel must be one of ${Object.keys(LOG_LEVEL).join('/')} (got ${String(config.logLevel)})`)
 	if (typeof config.tooEarlyPattern !== 'string') throw new Error(`step-compact: tooEarlyPattern must be a string (got ${typeof config.tooEarlyPattern})`)
+	if (typeof config.compactOnModelSwitch !== 'boolean') throw new Error(`step-compact: compactOnModelSwitch must be a boolean (got ${typeof config.compactOnModelSwitch})`)
+	if (!Number.isFinite(config.switchRetainTokens) || config.switchRetainTokens < 0) throw new Error('step-compact: switchRetainTokens must be a non-negative number')
 	if (config.tooEarlyPattern.trim() !== '') {
 		try {
 			new RegExp(config.tooEarlyPattern)
@@ -315,7 +321,11 @@ export function apply(ctx, rawConfig) {
 	}
 
 	/** 算本次要压的表面区间；语义见 `selectCompactRange`。 */
-	const rangeFor = (session) => {
+	/**
+	 * @param retainOverride - 本次使用的保留尾巴（token）。切换模型时传更小的值：
+	 * 目标供应商的缓存此刻是空的，留太多等于把大头原样重传。缺省走常规口径。
+	 */
+	const rangeFor = (session, retainOverride) => {
 		const meter = ctx.get('tokenMeter')
 		const measurement = meter !== undefined && typeof meter.measure === 'function' ? meter.measure(session) : undefined
 		return selectCompactRange({
@@ -328,7 +338,7 @@ export function apply(ctx, rawConfig) {
 					return void 0
 				}
 			},
-			retainTokens: effectiveRetainTokens(warn),
+			retainTokens: retainOverride === undefined ? effectiveRetainTokens(warn) : retainOverride,
 		})
 	}
 
@@ -339,14 +349,14 @@ export function apply(ctx, rawConfig) {
 	 * agentPresets 服务，此时退回 host 平面上的 ctx.compaction。
 	 * 用 ctx.get 而不是 ctx.<service>：前者不触发 inject 栅栏，缺服务给 undefined。
 	 */
-	const compact = async (agent, signal) => {
+	const compact = async (agent, signal, retainOverride) => {
 		const presets = ctx.get('agentPresets')
 		const engine = presets?.serviceFor(agent, 'compaction') ?? ctx.get('compaction')
 		if (engine === undefined || typeof engine.compactIfNeeded !== 'function') {
 			warn(`session ${agent.session.id}: no compaction service mounted; skipping`)
 			return null
 		}
-		const range = rangeFor(agent.session)
+		const range = rangeFor(agent.session, retainOverride)
 		// null = 没有可压的段落（表面全在保留尾巴里）；undefined = 算不出来，交给引擎。
 		if (range === null) return null
 		if (range !== undefined && typeof engine.compactRegion === 'function') {
@@ -460,6 +470,146 @@ export function apply(ctx, rawConfig) {
 			return next()
 		})
 	}
+
+	/**
+	 * 「切模型先压一次」：派发请求前比对**新旧路由**，只要 `provider` 或 `model` 变了，
+	 * 就在上传前把历史压一遍（`compactOnModelSwitch`）。
+	 *
+	 * 为什么必须做（用户 2026-12-01 口径）：换模型等于换一套前缀缓存。同一批历史在原
+	 * 模型那里是 cache-hit、按折扣计费，到了新模型那里全部算 cache-miss、按全价重传。
+	 * 2026-11-27 的事故里，会话从 baidu（缓存命中 95.6%）切到 dds（39.6%）以后，
+	 * 20.6M 输入 token 里约 19.1M 是被重复计费的全价重传。压缩一次把「重传的历史」
+	 * 换成「一次摘要调用的成本 + 压小后的历史」。
+	 *
+	 * 判据口径（用户明确要求）：
+	 * - **不同供应商的同名模型算不同模型**（`ali/deepseek-v4.1-flash` ≠
+	 *   `baidu/deepseek-v4.1-flash`）：缓存按端点走，不按模型名。所以比对的是
+	 *   `(provider, model)` 这一对，不是只看 provider，也不是只看 model。
+	 * - **只换 `reasoningEffort` 不算换模型**：路由三要素里只有 provider/model 参与比对。
+	 *   2026-10-27 的事故日志里 `deepseek-flash#high → deepseek-flash` 每 1–3 秒一次，
+	 *   若照 effort 压，会把会话压成每步一次摘要。
+	 *
+	 * 为什么还要一道「本 Epoch 已经压过」的门（不能无条件压）：offpeak 在 TIMEOUT / QUOTA
+	 * 时会**自动**换模型，付款失败或端点抖动的那几分钟里路由可能来回跳。若照「每次变化
+	 * 都压」执行，就会变成「切换 → 付一次摘要 → 再切换 → 再付一次」，把省下来的钱加倍
+	 * 赔进摘要调用。所以切换压缩与常规压缩共用同一套 Epoch 判据：压完之后要等上下文
+	 * 再涨一个压缩周期（`compactAtTokens - retainTokens`，至少 10%）才值得再压一次。
+	 *
+	 * 阈值以下不压：历史本身就不大时，压一次的摘要开销（要整读一遍旧历史）不小于直接
+	 * 重传，此时压缩是净亏。所以切换压缩的触发线就是常规的 {@link rearmAt}——
+	 * 只在「本来也值得压」的规模上生效。
+	 *
+	 * 只压一次：`compact()` 成功即返回，不重试循环。压缩失败不能挡住请求
+	 * （内置 compaction-basic 在同类路径上会抛 `MODEL_SWITCH_COMPACTION_FAILED`，
+	 * 本插件不接管这个决策：这里失败的语义是「照旧上传」，由内置的窗口压力兜底）。
+	 *
+	 * 与内置 compaction-basic 的 `agent/request`（`lib/index.js:856`）分工：
+	 * 内置那份只在**新目标自己的窗口阈值**之上才压（`compactPressure(..., true)`），
+	 * 而且它先跑（`prepend: true`）。我们排在它后面，量到的是它压完的长度：两件事不冲突，
+	 * 也不会为同一段历史付两次摘要钱。
+	 */
+	const compactBeforeSwitch = async (agent, previous, target, signal, where) => {
+		if (setting('compactOnModelSwitch') === false) return
+		if (agent?.session === undefined) return
+		if (signal !== undefined && signal.aborted) return
+		if (previous === undefined) return
+		if (typeof target?.provider !== 'string' || target.provider === '') return
+		if (typeof target?.model !== 'string' || target.model === '') return
+		const from = previous.config
+		// 只换 reasoningEffort 不算换模型：路由三要素里只有 provider/model 参与比对。
+		if (from?.provider === target.provider && from?.model === target.model) return
+		const sessionId = agent.session.id
+		if (inFlight.has(sessionId)) return
+		const { tokens } = contextLength(agent.session)
+		if (tokens === undefined) return
+
+		// Epoch 门：压完还没量过新的基准（表面刚被换过）→ 此刻量到的就是新基准，
+		// 已经压过了，不必再压。
+		if (needsBaseline.delete(sessionId)) {
+			baseline.set(sessionId, tokens)
+			armed.set(sessionId, false)
+			log(`session ${sessionId}: [${where}] ${from.provider}/${from.model} → ${target.provider}/${target.model}; history was just condensed (baseline ${tokens}), nothing to re-condense`)
+			return
+		}
+		const compactAt = setting('compactAtTokens')
+		const base = baseline.get(sessionId)
+		const cycle = Math.max(compactAt - setting('retainTokens'), Math.ceil(compactAt * 0.1), 1)
+		const rearmAt = base === undefined ? compactAt : Math.max(compactAt, base + cycle)
+		if (tokens < rearmAt) {
+			// 未越线时把武装状态复位：这是常规压缩该接手的地方。
+			armed.set(sessionId, true)
+			return
+		}
+		// 本 Epoch 已经压过一次（armed=false）且还没涨回来 → 不重复付摘要钱。
+		// 这道门正是 offpeak 在 TIMEOUT/QUOTA 下连续换模型时不出事的保证。
+		if (armed.get(sessionId) === false) {
+			log(`session ${sessionId}: [${where}] ${from.provider}/${from.model} → ${target.provider}/${target.model}; already condensed at this epoch (${tokens} < ${rearmAt}), skipping`)
+			return
+		}
+		// 节流：`enforce` 与用户手切可能在极短时间窗口里各写一次选择，只压一次。
+		const now = Date.now()
+		const last = lastAttempt.get(sessionId) ?? 0
+		if (now - last < setting('minIntervalMs')) {
+			log(`session ${sessionId}: [${where}] ${from.provider}/${from.model} → ${target.provider}/${target.model}; switch compaction throttled (${now - last}ms since last attempt)`)
+			return
+		}
+		lastAttempt.set(sessionId, now)
+		inFlight.add(sessionId)
+		try {
+			log(`session ${sessionId}: [${where}] model switch ${from.provider}/${from.model} → ${target.provider}/${target.model}; compacting ${tokens} tokens (>= ${rearmAt}) before upload`)
+			// 切换路径保留更短的尾巴：目标供应商的缓存此刻是空的，留太多等于把大头原样重传。
+			const result = await compact(agent, signal, setting('switchRetainTokens'))
+			if (result === null || result === undefined) {
+				log(`session ${sessionId}: [${where}] nothing condensable before the switch; uploading as is`)
+			} else {
+				// 与常规路径一致：压完要重新记基准，否则下一轮 pre-step 会按压前的长度判据立刻再压一次。
+				armed.set(sessionId, false)
+				needsBaseline.add(sessionId)
+				const range = result.shadowedRange
+				log(`session ${sessionId}: [${where}] switch compaction condensed ${range === undefined ? '?' : `${range.start}-${range.end}`}`)
+			}
+		} catch (error) {
+			const message = error?.message ?? String(error)
+			if (signal !== undefined && signal.aborted) {
+				log(`session ${sessionId}: [${where}] switch compaction cancelled`)
+			} else if (isTooEarly(message)) {
+				armed.set(sessionId, false)
+				needsBaseline.add(sessionId)
+				log(`session ${sessionId}: [${where}] switch compaction skipped (surface too small: ${message})`)
+			} else {
+				// 真实失败：只告警，绝不阻断请求。压缩是省钱的优化，不是正确性前提。
+				warn(`session ${sessionId}: [${where}] switch compaction failed, uploading the history as is: ${message}`)
+			}
+		} finally {
+			inFlight.delete(sessionId)
+		}
+	}
+
+	/**
+	 * `agent/request` 上的挂载：拿到「本次真实要用的路由」与「上一次请求头的路由」。
+	 *
+	 * 为什么挂这里而不是 `agent/pre-step`：pre-step 只知道插件/用户**打算**切到哪，
+	 * 而 `agent/request` 的 `next()` 返回的才是**真的**要发出去的 `{provider, model}`，
+	 * 连带 Effort 物化、默认模型播种、别的插件改写的结果都包含在内。用意图判断会漏掉
+	 * 「插件以为没切、实际切了」的情况（2026-11-27 正是这样：模型下拉里 dds 没启用，
+	 * 路由却在别的层被改了）。
+	 *
+	 * 不 `prepend`：内置 compaction-basic 的 `agent/request` 是 `prepend: true`，它已经
+	 * 按新目标的窗口压力压过一次；我们排在它后面，量到的是压完的长度，避免重复付摘要钱。
+	 *
+	 * 钩子**无条件挂载**，`compactOnModelSwitch` 在每次调用里现读（它是 `.volatile()` 键）。
+	 * 若按该键决定挂不挂，热改就变成静默空操作了：volatile 变更只改引用值、不重跑 `apply`
+	 * （cordis-plugin-loader lib/index.js:380-382），钩子永远保持装载时的样子。
+	 */
+	ctx.on('agent/request', async ({ agent, signal }, next) => {
+		const config = await next()
+		try {
+			await compactBeforeSwitch(agent, agent?.session?.requestHeader?.(), config, signal, 'model-switch')
+		} catch (error) {
+			warn('model-switch compaction failed:', error?.message ?? String(error))
+		}
+		return config
+	})
 
 	// 钩子 2：回合级（`agent/turn-stopping`）—— 兜住「本回合最后一步之后才越线」的情况：
 	// 那一步之后再没有 pre-step，只有回合结束这一次机会。

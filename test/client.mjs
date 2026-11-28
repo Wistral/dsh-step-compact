@@ -3,7 +3,7 @@
  *
  * 目标不是「画得像不像」，而是这四条硬约束：
  *  1. 座位注册契约：`settings.plugins.tab` + `{ id, order, label }`，label 是函数；
- *  2. 参数表单只碰 7 个 volatile 键，写入走 `mutate(ops, revision)`，空值发 `unset`；
+ *  2. 参数表单只碰 9 个 volatile 键，写入走 `mutate(ops, revision)`，空值发 `unset`；
  *  3. 统计面板只读 `/api/step-compact/stats`，状态机（loading / ready / failed /
  *     scan.running 轮询）都有可视反馈，不因为接口挂了就白屏；
  *  4. 宿主要是没有 `slots` / `configForms`，apply 不抛异常、也不注册。
@@ -144,6 +144,12 @@ equal(mod.STATS_PATH, '/api/step-compact/stats', '统计接口路径')
 	equal(byField.get('tooEarlyPattern'), undefined, '纯空白等价于清空')
 	ok(!byField.has('hookPreStep'), '非 volatile 字段永远不进写入意图')
 
+	// 「换供应商先压一次」两个字段（compactOnModelSwitch / switchRetainTokens）
+	const switchEdits = mod.toEdits({ compactOnModelSwitch: false, switchRetainTokens: '8000' })
+	const switchByField = new Map(switchEdits.map((edit) => [edit.field, edit.value]))
+	equal(switchByField.get('compactOnModelSwitch'), false, '布尔开关能关掉切换压缩')
+	equal(switchByField.get('switchRetainTokens'), 8000, '切换保留尾巴按 token 写入')
+
 	let threw = false
 	try {
 		mod.toEdits({ compactAtTokens: 'abc' })
@@ -253,6 +259,7 @@ function fakeConfigForms({ snapshot, mutate } = {}) {
 			compactAtTokens: 100000, retainTokens: 40000, minIntervalMs: 60000,
 			trigger: 'context-overflow', skipInboundSteps: false, logLevel: 'info',
 			tooEarlyPattern: 'not smaller than the shadowed',
+			compactOnModelSwitch: true, switchRetainTokens: 8000,
 			hookPreStep: true, hookTurnStopping: true,
 		},
 		base: {},

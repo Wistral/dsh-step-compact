@@ -18,6 +18,8 @@
 - **自己选压缩区间**，保留 `retainTokens` 的尾部原文、且不切断工具调用对。把选择权交给引擎
   意味着只留最后一个表面节点，agent 刚读过的东西全被换成摘要，实战表现是同一批文件被反复
   重读，见 [为什么不用引擎自己的区间](#为什么不用引擎自己的区间)。
+- **换供应商时先压一次再上传**（`compactOnModelSwitch`）：前缀缓存不跨供应商共享，不压就等于
+  把整段历史按全价重传一遍，见 [切模型先压一次](#切模型先压一次compactonmodelswitch)。
 - **关键参数都可配**（0.4.0 起）：9 个键由 `export const Config` 声明，loader 在激活前校验；
   调参键走 `.volatile()` 热更新、开关类键触发该行重载，两者都不用重启进程。见 [配置](#配置)。
 - 声明 schema 用的 schemastery 走**动态解析**（0.5.0 起 ESM 优先、CJS 兜底）：解析失败时降级为
@@ -61,8 +63,11 @@
 | `skipInboundSteps` | `true` | 有入站消息的那一步是否跳过检查（见下） |
 | `logLevel` | `'info'` | `'silent'`（不输出）\| `'warn'`（只告警）\| `'info'`（全量） |
 | `tooEarlyPattern` | `'not smaller than the shadowed'` | 引擎拒绝文案里识别「时机偏早」的正则（大小写不敏感）；**留空字符串 = 关闭该特判** |
+| `compactOnModelSwitch` | `true` | 派发请求前发现**路由换了供应商**就先压一次历史（见 [切模型先压一次](#切模型先压一次compactonmodelswitch)） |
+| `switchRetainTokens` | `8000` | 切换压缩时保留的尾部 token（比 `retainTokens` 更短：目标供应商的缓存此刻是空的） |
 
-三个数值键与 `trigger` / `skipInboundSteps` / `logLevel` / `tooEarlyPattern` 标了 `.volatile()`：
+三个数值键与 `trigger` / `skipInboundSteps` / `logLevel` / `tooEarlyPattern` /
+`compactOnModelSwitch` / `switchRetainTokens` 标了 `.volatile()`：
 Loader 判定「纯 volatile 变更」后**只把新值写进引用、不重跑 `apply`**
 （`cordis-plugin-loader/lib/index.js:380-382`），而插件每次用都 `.get()` 读当前值，所以改这些键
 `patchReload: live`、立即生效、无需重启。`hookPreStep` / `hookTurnStopping` 决定挂不挂钩子、
@@ -307,6 +312,46 @@ running，此时提交的新消息按上游语义进队列条（与「agent 正�
 4. 剪切点若落在 `tool/result` 上就往前退，保证不切断 assistant 工具调用与它的结果；
 5. 交给 `engine.compactRegion(start, end, agent, signal)`——引擎仍会自己做配对与表面稳定性
    校验，拒绝时退回第 1 段那条路径。
+
+## 切模型先压一次（`compactOnModelSwitch`）
+
+**不同供应商之间的前缀缓存各管各的。** 换供应商时若把历史原样重传，新供应商那边全部算
+cache-miss，整段历史按全价计费一遍。2026-11-27 的事故就是这条路径：会话从 baidu
+（缓存命中 95.6%）被切到 dds（39.6%），429 条消息里 20,582,901 输入 token，其中约
+19.1M 是被重复计费的全价重传（同批量缓存命中金额的对照见该次分析的逐消息统计）。
+
+所以本插件挂在 `agent/request` 上，在请求真正派发**之前**比对路由：
+
+- `previous = agent.session.requestHeader()`，`target = await next()`；
+- 比对的是 **`(provider, model)` 这一对**：任一项变了就是换模型。
+  **不同供应商的同名模型算不同模型**（`ali/deepseek-v4.1-flash` ≠
+  `baidu/deepseek-v4.1-flash`）——缓存按端点走，不按模型名；
+- **只换 `reasoningEffort` 不算换模型**（2026-10-27 的事故日志里 `deepseek-flash#high →
+  deepseek-flash` 每 1–3 秒一次，照 effort 压会把会话压成每步一次摘要）；
+- 压的时候用 `switchRetainTokens`（默认 8000，比常规 `retainTokens` 短得多）：目标端点
+  的缓存此刻是空的，留太多等于把大头原样重传；
+- **阈值以下不压**：历史不够大时，摘要要整读一遍旧历史，开销不小于直接重传，压缩是净亏。
+  触发线与常规压缩同为 `rearmAt`（见 [重新武装的判据](#重新武装的判据v070-改)）；
+- **同一段历史只压一次**（Epoch 门）：`offpeak-model` 在 TIMEOUT / QUOTA 时会**自动**换模型，
+  端点抖动那几分钟里路由可能来回跳。若照「每次变化都压」执行，就会变成「切换 → 付一次摘要
+  → 再切换 → 再付一次」，把省下来的钱加倍赔进摘要调用。所以切换压缩与常规压缩共用同一套
+  Epoch 判据：压完要等上下文再涨一个压缩周期才值得再压；
+- 只压一次，不重试循环；**失败只告警、请求照发**。压缩是省钱的优化，不是正确性前提：
+  内置 `compaction-basic` 在同类路径上会抛 `MODEL_SWITCH_COMPACTION_FAILED` 挡住请求，
+  本插件不接管这个决策，装不下仍由内置的窗口压力兜底；
+- `minIntervalMs` 节流：插件调度与用户手切可能在极短窗口里各写一次选择，只压一次。
+
+为什么挂 `agent/request` 而不是 `agent/pre-step`：pre-step 只知道**打算**切到哪一个，
+`agent/request` 的 `next()` 返回的才是**真的**要发出去的 `{provider, model}`，effort 物化、
+默认模型播种、别的插件改写的结果都在里面。用意图判断会漏掉「以为没切、实际切了」的情况。
+
+不 `prepend`：内置 `compaction-basic` 的 `agent/request` 是 `prepend: true`，它已经按新目标
+的窗口压力压过一次；本插件排在它后面，量到的是压完的长度，避免重复付摘要钱。
+
+**代价要说清**：压缩要付一次摘要调用（读一遍旧历史），并且会丢掉新模型本可以容纳的细节。
+它只在「新端点的前缀缓存亲和性弱/没有」时才赚——dds 那种转售端点正是如此。同供应商换模型
+时缓存设施理论上仍共享（`(provider, model)` 里 provider 没变，但 model 变了，缓存键因此也变），
+按你 2026-12-01 的口径仍然要压；Epoch 门与阈值门保证不会为同一段历史反复付费。
 
 ## 运行行为
 

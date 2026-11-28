@@ -83,7 +83,7 @@ try {
 		// 协议仍然是这个形状」也钉住了。
 		const read = (value) => (value?.[VOLATILE_WRITE] !== undefined && typeof value.get === 'function' ? value.get() : value)
 		check(
-			'schema 能填默认值（DEFAULT_CONFIG 的 9 个键）',
+			'schema 能填默认值（DEFAULT_CONFIG 的 11 个键）',
 			filled !== undefined && read(filled.compactAtTokens) === 100000 && read(filled.retainTokens) === 40000 && read(filled.logLevel) === 'info' && filled.hookPreStep === true,
 			JSON.stringify(filled),
 		)
@@ -92,6 +92,20 @@ try {
 			filled !== undefined && isVolatile(filled.compactAtTokens) && isVolatile(filled.minIntervalMs) && !isVolatile(filled.hookPreStep),
 			`compactAtTokens=${JSON.stringify(filled?.compactAtTokens)}, hookPreStep=${JSON.stringify(filled?.hookPreStep)}`,
 		)
+		check(
+			'切模型压缩两个键有默认值且在 schema 里（否则设置页看不到）',
+			filled !== undefined && read(filled.compactOnModelSwitch) === true && read(filled.switchRetainTokens) === 8000 && isVolatile(filled.compactOnModelSwitch) && isVolatile(filled.switchRetainTokens),
+			`compactOnModelSwitch=${JSON.stringify(filled?.compactOnModelSwitch)}, switchRetainTokens=${JSON.stringify(filled?.switchRetainTokens)}`,
+		)
+		check('compactOnModelSwitch 非布尔被 schema 拒绝', (() => {
+			if (typeof withSchema.Config !== 'function') return false
+			try {
+				withSchema.Config({ compactOnModelSwitch: 'yes' })
+				return false
+			} catch {
+				return true
+			}
+		})())
 		check('schema 值非法时抛错（校验真的生效）', (() => {
 			if (typeof withSchema.Config !== 'function') return false
 			try {

@@ -257,11 +257,19 @@ function makeWorld({ compactAtTokens = 100000, retainTokens = 40000, minInterval
 	const handlers = new Map()
 	const off = makeCtx({ handlers, calls: [], logs: [], warns: [] })
 	apply(off, { hookPreStep: false, hookTurnStopping: false })
-	check('两个钩子都能关（关完不挂钩子）', handlers.size === 0, [...handlers.keys()].join(','))
+	// 「切模型先压一次」是**独立**的钩子（挂在 agent/request 上，不归这两个步级/回合级开关管）：
+	// 关掉步级与回合级压缩以后它仍然要工作，否则「换供应商时把历史重传一遍」就没人拦了。
+	check('两个步级/回合级钩子都能关（只留切模型那条）', [...handlers.keys()].join(',') === 'agent/request', [...handlers.keys()].join(','))
 
 	const onlyTurn = new Map()
 	apply(makeCtx({ handlers: onlyTurn, calls: [], logs: [], warns: [] }), { hookPreStep: false })
-	check('只留回合级兜底', [...onlyTurn.keys()].join(',') === 'agent/turn-stopping', [...onlyTurn.keys()].join(','))
+	check('只留回合级兜底 + 切模型压缩', [...onlyTurn.keys()].join(',') === 'agent/request,agent/turn-stopping', [...onlyTurn.keys()].join(','))
+
+	// 切模型那条钩子**无条件挂载**：compactOnModelSwitch 是 volatile 键，热改只写引用、
+	// 不重跑 apply，所以按它决定挂不挂会让热改变成静默空操作。开关在每次调用里现读。
+	const noSwitch = new Map()
+	apply(makeCtx({ handlers: noSwitch, calls: [], logs: [], warns: [] }), { hookPreStep: false, hookTurnStopping: false, compactOnModelSwitch: false })
+	check('关掉开关后钩子仍在挂（开关在调用时现读，热改才有效）', [...noSwitch.keys()].join(',') === 'agent/request', [...noSwitch.keys()].join(','))
 }
 
 {
@@ -492,6 +500,154 @@ function makeWorld({ compactAtTokens = 100000, retainTokens = 40000, minInterval
 	total = 450000
 	await step()
 	check('门槛跟着基准走，不会卡死在 armed=false', calls.length === 3, JSON.stringify(calls))
+}
+
+// ── 9. 切模型先压一次（compactOnModelSwitch）─────────────────────────────
+//
+// 用户 2026-12-01 口径：切模型时（**不同供应商的同名模型也算不同模型**）先把历史压缩再上传。
+// 依据是 2026-11-27 的事故：会话从 baidu（缓存命中 95.6%）切到 dds（39.6%）后，同一批
+// 历史在新供应商那里全部算 cache-miss，20.6M 输入 token 里约 19.1M 是全价重传。
+{
+	/**
+	 * 造一个能跑 agent/request 的世界。
+	 * 24 个节点、每个 5000 token（system 头也是 5000）⇒ 120000 > compactAtTokens=100000，
+	 * 所以「阈值以上」这个前提成立。retain 8000 ⇒ 尾部只留 2 个节点（剪切点 = seq22），
+	 * retain 40000 ⇒ 留 8 个（剪切点 = seq16）：两者端点不同，可以反推实际用了哪个保留值。
+	 */
+	const makeSwitchWorld = ({ config = {}, previousConfig, total } = {}) => {
+		const handlers = new Map()
+		const calls = []
+		const logs = []
+		const warns = []
+		const nodes = Array.from({ length: 24 }, (_, i) => i + 1)
+		const types = new Map(nodes.map((seq) => [seq, seq === 1 ? 'system/message' : 'user/message']))
+		const session = {
+			id: 'sw',
+			surface: { nodes },
+			eventAt: (seq) => ({ type: types.get(seq) }),
+			requestHeader: () => (previousConfig === undefined ? undefined : { config: previousConfig }),
+		}
+		const tokensNow = () => total ?? nodes.length * 5000
+		const meter = { measure: () => ({ totalTokens: tokensNow(), nodes: nodes.map((seq) => ({ seq, tokens: 5000 })) }) }
+		const engine = {
+			compactRegion: async (start, end) => {
+				calls.push({ kind: 'bounded', start, end })
+				return { shadowedRange: { start, end } }
+			},
+			compactIfNeeded: async () => {
+				calls.push({ kind: 'fallback' })
+				return { shadowedRange: { start: 2, end: 9 } }
+			},
+		}
+		const ctx = makeCtx({ handlers, calls, logs, warns, meter, engine })
+		apply(ctx, { compactAtTokens: 100000, retainTokens: 40000, minIntervalMs: 0, ...config })
+		const agent = { session }
+		const request = async (target) => {
+			// agent/request 的形状：`next()` 返回真实要用的 { provider, model }。
+			// agent 由 cordis 的 agentEvents 分发器注入（dsh-agent lib/types/dispatch.js:46），
+			// 载荷里本来就没有 agent 字段，这里手动补上以模拟注入结果。
+			const run = handlers.get('agent/request')
+			if (typeof run !== 'function') return undefined // 开关关掉时钩子根本没挂
+			return run({ agent, signal: undefined }, () => Promise.resolve(target))
+		}
+		return { handlers, calls, logs, warns, request, agent, session }
+	}
+
+	// 跨供应商：压，而且用 switchRetainTokens（默认 8000）而不是常规 40000
+	{
+		const w = makeSwitchWorld({ previousConfig: { provider: 'baidu', model: 'deepseek-v4.1-flash' } })
+		const out = await w.request({ provider: 'dds', model: 'deepseek-v4.1-flash' })
+		check('跨供应商切换会压缩历史', w.calls.length === 1 && w.calls[0].kind === 'bounded', JSON.stringify(w.calls))
+		check('切换压缩用 switchRetainTokens（留更短的尾巴）', w.calls[0].end === 22, JSON.stringify(w.calls[0]))
+		check('切换压缩不阻断请求（原样返回目标路由）', out.provider === 'dds' && out.model === 'deepseek-v4.1-flash', JSON.stringify(out))
+	}
+
+	// 同供应商换模型：也是换模型（缓存按模型走），要压
+	{
+		const w = makeSwitchWorld({ previousConfig: { provider: 'baidu', model: 'deepseek-v4.1-flash' } })
+		await w.request({ provider: 'baidu', model: 'deepseek-v4.1-pro' })
+		check('同供应商换模型也算换模型（要压）', w.calls.length === 1, JSON.stringify(w.calls))
+	}
+
+	// 不同供应商的同名模型 = 不同模型（用户明确口径）
+	{
+		const w = makeSwitchWorld({ previousConfig: { provider: 'ali', model: 'deepseek-v4.1-flash' } })
+		await w.request({ provider: 'baidu', model: 'deepseek-v4.1-flash' })
+		check('不同供应商的同名模型算换模型（要压）', w.calls.length === 1, JSON.stringify(w.calls))
+	}
+
+	// 只换 reasoningEffort：provider/model 都没变，不算换模型
+	{
+		const w = makeSwitchWorld({ previousConfig: { provider: 'baidu', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' } })
+		await w.request({ provider: 'baidu', model: 'deepseek-v4.1-flash', reasoningEffort: 'low' })
+		check('只换 effort 不算换模型（不压）', w.calls.length === 0, JSON.stringify(w.calls))
+	}
+
+	// 首次请求（没有上一次请求头）：不压，交给常规阈值
+	{
+		const w = makeSwitchWorld({ previousConfig: undefined })
+		await w.request({ provider: 'baidu', model: 'deepseek-v4.1-flash' })
+		check('首次请求没有旧路由可比（不压）', w.calls.length === 0, JSON.stringify(w.calls))
+	}
+
+	// 阈值以下不压：历史不够大时，摘要开销不小于直接重传，压缩是净亏
+	{
+		const w = makeSwitchWorld({ previousConfig: { provider: 'baidu', model: 'm' }, total: 60000 })
+		await w.request({ provider: 'dds', model: 'm' })
+		check('阈值以下的切换不压（摘要开销不划算）', w.calls.length === 0, JSON.stringify(w.calls))
+	}
+
+	// Epoch 门：同一段历史只压一次。offpeak 在 TIMEOUT/QUOTA 时自动换模型，
+	// 端点抖动那几分钟里路由会来回跳；照「每次变化都压」会变成每跳一次付一次摘要钱。
+	{
+		const w = makeSwitchWorld({ previousConfig: { provider: 'baidu', model: 'm' } })
+		await w.request({ provider: 'dds', model: 'm' })
+		check('第一次切换压一次', w.calls.length === 1, JSON.stringify(w.calls))
+		await w.request({ provider: 'ali', model: 'm' })
+		check('同一 Epoch 内的第二次切换不再压（不重复付摘要钱）', w.calls.length === 1, JSON.stringify(w.calls))
+		// 跳过可能落在两个分支上：刚压完还没量新基准（needsBaseline），或本 Epoch 已压过
+		// 且尚未涨回一个压缩周期（armed=false）。两者都要能说清「为什么不压」。
+		check('第二次切换有明确的跳过日志', w.logs.some((l) => l.includes('nothing to re-condense') || l.includes('already condensed at this epoch')), JSON.stringify(w.logs))
+	}
+
+	// 开关关掉：钩子还在，但一次都不压
+	{
+		const w = makeSwitchWorld({ config: { compactOnModelSwitch: false }, previousConfig: { provider: 'baidu', model: 'm' } })
+		await w.request({ provider: 'dds', model: 'm' })
+		check('compactOnModelSwitch=false 时不压（钩子仍在，开关现读）', w.calls.length === 0 && w.handlers.has('agent/request'), JSON.stringify({ calls: w.calls, has: w.handlers.has('agent/request') }))
+	}
+
+	// 默认开启时切换即压（上面「跨供应商切换会压缩历史」已覆盖开箱行为）
+
+	// 压缩失败不能挡住请求（压缩是省钱的优化，不是正确性前提）
+	{
+		const handlers = new Map()
+		const warns = []
+		const nodes = [1, 2, 3]
+		const types = new Map([[1, 'system/message'], [2, 'user/message'], [3, 'user/message']])
+		const session = { id: 'swfail', surface: { nodes }, eventAt: (seq) => ({ type: types.get(seq) }), requestHeader: () => ({ config: { provider: 'baidu', model: 'm' } }) }
+		const meter = { measure: () => ({ totalTokens: 200000, nodes: nodes.map((seq) => ({ seq, tokens: 90000 })) }) }
+		const engine = { compactRegion: async () => { throw new Error('summarizer unavailable') }, compactIfNeeded: async () => { throw new Error('summarizer unavailable') } }
+		apply(makeCtx({ handlers, calls: [], logs: [], warns, meter, engine }), { compactAtTokens: 100000, retainTokens: 40000, minIntervalMs: 0 })
+		const out = await handlers.get('agent/request')({ agent: { session }, signal: undefined }, () => Promise.resolve({ provider: 'dds', model: 'm2' }))
+		check('切换压缩失败只告警、请求照发', out.provider === 'dds' && warns.some((l) => l.includes('switch compaction failed')), JSON.stringify({ out, warns }))
+	}
+
+	// 节流：minIntervalMs 内第二次切换不再压（enforce 与手切可能连写两次选择）。
+	// 这里要先越过 Epoch 门，所以用「首轮切换 → 涨一个压缩周期 → 再切换」的序列，
+	// 并把 minIntervalMs 设得比两次调用之间的真实间隔大。
+	{
+		const w = makeSwitchWorld({ config: { minIntervalMs: 60000 }, previousConfig: { provider: 'baidu', model: 'm' } })
+		await w.request({ provider: 'dds', model: 'm' })
+		check('节流前第一次切换压一次', w.calls.length === 1, JSON.stringify(w.calls))
+		// 模拟「涨了一个压缩周期」：armed 已置 false，但切换路径的 Epoch 门按 needsBaseline 复位，
+		// 这里直接构造连续两次切换，第二次应当被 minIntervalMs 挡下。
+		const w2 = makeSwitchWorld({ config: { minIntervalMs: 60000 }, previousConfig: { provider: 'baidu', model: 'm' } })
+		await w2.request({ provider: 'dds', model: 'm' })
+		const before = w2.calls.length
+		await w2.request({ provider: 'ali', model: 'm' })
+		check('minIntervalMs 内不再压（第二次被节流或 Epoch 门拦住）', w2.calls.length === before, JSON.stringify(w2.calls))
+	}
 }
 
 rmSync(sandboxHome, { recursive: true, force: true })

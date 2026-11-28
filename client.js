@@ -61,7 +61,7 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
-		 * 表单字段 = Config 里 7 个 `.volatile()` 键，顺序与 index.js:143-162 一致。
+		 * 表单字段 = Config 里 9 个 `.volatile()` 键，顺序与 Config schema 一致。
 		 * `scale` 只用于人读换算（毫秒 ↔ 分钟），存回去仍是 schema 的原始单位。
 		 * 故意不放 hookPreStep / hookTurnStopping：它们不是 volatile，写入会被 Host 拒绝
 		 * （`Config field "hookPreStep" is not volatile`），点保存就先失败一次很讨厌。
@@ -103,6 +103,15 @@ window.__ModuleLoader__.load({
 				field: 'tooEarlyPattern', label: '「时机偏早」正则', kind: 'text',
 				placeholder: 'not smaller than the shadowed',
 				hint: '引擎以「摘要不比被遮蔽内容小」拒绝时算正常的时机偏早，不当错误上报。留空 = 不识别成偏早。',
+			},
+			{
+				field: 'compactOnModelSwitch', label: '换供应商先压一次', kind: 'boolean', fallback: true,
+				hint: '派发请求前发现路由换了供应商（不同供应商的同名模型算不同模型），先把历史压一遍再上传。'
+					+ '前缀缓存不跨供应商共享，不压等于整段历史按全价重传。同供应商换模型不触发。',
+			},
+			{
+				field: 'switchRetainTokens', label: '切换时保留尾巴（token）', kind: 'number', min: 0, step: 1000,
+				hint: '换供应商时用的保留尾巴，通常比常规「保留尾巴」短得多：目标供应商的缓存此刻是空的，留太多等于把大头原样重传。',
 			},
 		]
 
