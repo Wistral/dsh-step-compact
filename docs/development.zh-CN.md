@@ -169,15 +169,15 @@ for (const k of Object.keys(Config.dict)) console.log(k, Config.dict[k].meta?.vo
 ```bash
 H=/tmp/sc-home
 rm -rf "$H"; mkdir -p "$H/profiles/headless/node_modules"
-npm pack                                    # → dsh-step-compact-0.7.0.tgz
-tar -xzf dsh-step-compact-0.7.0.tgz
+npm pack                                    # → dsh-step-compact-*.tgz
+tar -xzf dsh-step-compact-*.tgz
 mv package "$H/profiles/headless/node_modules/dsh-step-compact"
 mkdir -p "$H/profiles/headless/node_modules/@deepseek-ai"
 SCHEMA=$(node -e "import('./test/env.mjs').then(m => console.log(m.findSchemastery() ?? ''))")
 [ -n "$SCHEMA" ] && ln -s "$SCHEMA" "$H/profiles/headless/node_modules/@deepseek-ai/schemastery"
 cat > "$H/profiles/headless/package.json" <<'JSON'
 { "name": "dsh-profile-headless", "private": true,
-  "dependencies": { "dsh-step-compact": "file:/path/to/dsh-step-compact-0.7.0.tgz" },
+  "dependencies": { "dsh-step-compact": "file:/path/to/dsh-step-compact-<version>.tgz" },
   "dsh": { "profile": { "bundles": [ "@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless", "dsh-step-compact" ] } } }
 JSON
 # 只做 config 覆盖，挂载行由包内 cordis.patch.yml 的 insert 声明（两层都 insert 会 boot 失败）

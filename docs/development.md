@@ -100,15 +100,15 @@ reproduce the "no schema" path.
 ```bash
 H=/tmp/sc-home
 rm -rf "$H"; mkdir -p "$H/profiles/headless/node_modules"
-npm pack                                    # -> dsh-step-compact-0.7.0.tgz
-tar -xzf dsh-step-compact-0.7.0.tgz
+npm pack                                    # -> dsh-step-compact-*.tgz
+tar -xzf dsh-step-compact-*.tgz
 mv package "$H/profiles/headless/node_modules/dsh-step-compact"
 mkdir -p "$H/profiles/headless/node_modules/@deepseek-ai"
 SCHEMA=$(node -e "import('./test/env.mjs').then(m => console.log(m.findSchemastery() ?? ''))")
 [ -n "$SCHEMA" ] && ln -s "$SCHEMA" "$H/profiles/headless/node_modules/@deepseek-ai/schemastery"
 cat > "$H/profiles/headless/package.json" <<'JSON'
 { "name": "dsh-profile-headless", "private": true,
-  "dependencies": { "dsh-step-compact": "file:/path/to/dsh-step-compact-0.7.0.tgz" },
+  "dependencies": { "dsh-step-compact": "file:/path/to/dsh-step-compact-<version>.tgz" },
   "dsh": { "profile": { "bundles": [ "@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless", "dsh-step-compact" ] } } }
 JSON
 # config override only; the mount row is declared by the package's cordis.patch.yml

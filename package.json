@@ -1,6 +1,6 @@
 {
 	"name": "dsh-step-compact",
-	"version": "0.7.0",
+	"version": "0.7.1",
 	"description": "Compact the DSH conversation context when its current length crosses a threshold: per-step trigger with a turn-end fallback, a self-selected range that keeps the tail verbatim, a compaction before switching providers, plus a settings page with a savings report. 上下文长度达到阈值就触发一次上下文压缩的 DSH 插件。",
 	"type": "module",
 	"main": "index.js",

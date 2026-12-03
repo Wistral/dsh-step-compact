@@ -52,7 +52,7 @@ is sent to a different provider, because prefix caches do not cross provider bou
 # from a tarball (recommended: the profile's node_modules can resolve schemastery, so the
 # settings page and config validation are available)
 npm pack
-dsh plugin --profile web add file:./dsh-step-compact-0.7.0.tgz
+dsh plugin --profile web add file:./dsh-step-compact-*.tgz
 
 # from a source checkout (no node_modules -> schema degrades to "absent"; behaviour is identical,
 # the settings page just has no fields)

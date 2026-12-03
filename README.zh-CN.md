@@ -28,7 +28,7 @@ Harness 自带的 `compaction-basic` 在上下文达到模型窗口的一定比�
 ```bash
 # 从 tarball 安装（推荐：profile 的 node_modules 能解析到 schemastery，设置页与配置校验都在）
 npm pack
-dsh plugin --profile web add file:./dsh-step-compact-0.7.0.tgz
+dsh plugin --profile web add file:./dsh-step-compact-*.tgz
 
 # 从源码目录安装（没有 node_modules → schema 退化为 absent；行为一致，只是设置页没有字段）
 dsh plugin --profile web add link:/path/to/dsh-step-compact

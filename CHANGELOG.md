@@ -3,6 +3,26 @@
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 每条都写「为什么改」，因为本插件的几次改动都是在真实会话上踩出来的。
 
+## [0.7.1] - 2026-12-03
+
+首次公开发布（GitHub）带上的文档与打包修正。**代码与 0.7.0 完全相同**，只动了文档、许可证与测试的
+路径解析，所以单独发一个补丁版号，避免把已发布的 `v0.7.0` 标签挪位置。
+
+### 文档
+
+- README 改为英文默认（`README.md`）+ 中文对照（`README.zh-CN.md`），两份顶部互链；设计论证、
+  事故复盘、测试与冒烟步骤移到 `docs/`（`design.md` / `development.md`，各带中文版），README
+  只留结论与链接。
+- 补 `LICENSE`（MIT）。
+- `package.json` 补 `repository` / `homepage` / `bugs` / `engines`，`files` 加中文 README 与 `docs/`，
+  描述改为中英双语。
+
+### 修复
+
+- 测试不再写死本机安装路径（`/dsh-home`、全局 npm 前缀下的 schemastery），统一由 `test/env.mjs`
+  探测；探不到真实 schemastery 时打印探测路径并跳过该组断言，而不是报失败。本机专属覆盖走
+  `test/env.local`（已 gitignore，模板 `test/env.local.example`）。
+
 ## [0.7.0] - 2026-12-03
 
 ### 新增
@@ -24,14 +44,6 @@
   - 切换压缩用更短的尾巴（目标端点此刻没有缓存留底）；
   - 只压一次、`minIntervalMs` 节流、**失败只告警不挡请求**（压缩是省钱的优化，
     装不下仍由内置 compaction-basic 的窗口压力兜底）。
-
-### 文档
-
-- README 改为英文默认（`README.md`）+ 中文对照（`README.zh-CN.md`），两份顶部互链；
-  设计论证、事故复盘、测试与冒烟步骤移到 `docs/`（中英各一份），README 只留结论与链接。
-- 补 `LICENSE`（MIT）；`package.json` 补 `repository` / `homepage` / `bugs` / `engines`，
-  `files` 加中文 README 与 `docs/`。
-- 测试不再写死本机安装路径，统一走 `test/env.mjs` 探测，探不到就跳过而不是误报失败。
 
 ### 修复
 
@@ -190,6 +202,7 @@
 - 挂载行只在包内 `cordis.patch.yml` 声明一次：两层都 `insert` 同一个 id 会让整个 profile
   起不来（`duplicate loader entry id: step-compact`）。
 
+[0.7.1]: https://github.com/Wistral/dsh-step-compact/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Wistral/dsh-step-compact/compare/v0.5.0...v0.7.0
 [0.6.1]: https://github.com/Wistral/dsh-step-compact/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Wistral/dsh-step-compact/compare/v0.5.0...v0.6.0
