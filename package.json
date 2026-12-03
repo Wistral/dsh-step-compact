@@ -1,7 +1,7 @@
 {
 	"name": "dsh-step-compact",
 	"version": "0.7.0",
-	"description": "上下文长度达到阈值（含命中缓存的输入 token）就触发一次上下文压缩的 DSH 插件；步级（agent/pre-step）为主、回合结束兜底，自选压缩区间并保留尾部原文，换供应商前先压一次历史再上传，另带设置页参数表单与历史收益统计。",
+	"description": "Compact the DSH conversation context when its current length crosses a threshold: per-step trigger with a turn-end fallback, a self-selected range that keeps the tail verbatim, a compaction before switching providers, plus a settings page with a savings report. 上下文长度达到阈值就触发一次上下文压缩的 DSH 插件。",
 	"type": "module",
 	"main": "index.js",
 	"exports": {
@@ -15,10 +15,23 @@
 		"lib",
 		"cordis.patch.yml",
 		"README.md",
-		"CHANGELOG.md"
+		"README.zh-CN.md",
+		"CHANGELOG.md",
+		"docs"
 	],
 	"scripts": {
 		"test": "node test/mock.mjs && node test/schema-resolution.mjs && node test/stats.mjs && node test/client.mjs"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Wistral/dsh-step-compact.git"
+	},
+	"homepage": "https://github.com/Wistral/dsh-step-compact#readme",
+	"bugs": {
+		"url": "https://github.com/Wistral/dsh-step-compact/issues"
+	},
+	"engines": {
+		"node": ">=20.12"
 	},
 	"license": "MIT",
 	"keywords": [

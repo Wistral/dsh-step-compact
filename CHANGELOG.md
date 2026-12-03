@@ -182,7 +182,9 @@
 - 挂载行只在包内 `cordis.patch.yml` 声明一次：两层都 `insert` 同一个 id 会让整个 profile
   起不来（`duplicate loader entry id: step-compact`）。
 
-[0.6.0]: https://git.lubancat.lan/localproject/dsh-step-compact/compare/v0.5.0...HEAD
-[0.5.0]: https://git.lubancat.lan/localproject/dsh-step-compact/compare/v0.4.0...v0.5.0
-[0.4.0]: https://git.lubancat.lan/localproject/dsh-step-compact/compare/v0.3.0...v0.4.0
-[0.3.0]: https://git.lubancat.lan/localproject/dsh-step-compact/compare/v0.2.0...v0.3.0
+[0.7.0]: https://github.com/Wistral/dsh-step-compact/compare/v0.5.0...v0.7.0
+[0.6.1]: https://github.com/Wistral/dsh-step-compact/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/Wistral/dsh-step-compact/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/Wistral/dsh-step-compact/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/Wistral/dsh-step-compact/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/Wistral/dsh-step-compact/compare/v0.2.0...v0.3.0
