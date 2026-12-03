@@ -3,7 +3,7 @@
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 每条都写「为什么改」，因为本插件的几次改动都是在真实会话上踩出来的。
 
-## [0.7.0] - 未发布
+## [0.7.0] - 2026-12-03
 
 ### 新增
 
@@ -24,6 +24,14 @@
   - 切换压缩用更短的尾巴（目标端点此刻没有缓存留底）；
   - 只压一次、`minIntervalMs` 节流、**失败只告警不挡请求**（压缩是省钱的优化，
     装不下仍由内置 compaction-basic 的窗口压力兜底）。
+
+### 文档
+
+- README 改为英文默认（`README.md`）+ 中文对照（`README.zh-CN.md`），两份顶部互链；
+  设计论证、事故复盘、测试与冒烟步骤移到 `docs/`（中英各一份），README 只留结论与链接。
+- 补 `LICENSE`（MIT）；`package.json` 补 `repository` / `homepage` / `bugs` / `engines`，
+  `files` 加中文 README 与 `docs/`。
+- 测试不再写死本机安装路径，统一走 `test/env.mjs` 探测，探不到就跳过而不是误报失败。
 
 ### 修复
 
