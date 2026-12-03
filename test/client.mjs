@@ -16,9 +16,13 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { createHarness } from './mini-react.mjs'
+import { dshHome } from './env.mjs'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const clientPath = join(root, 'client.js')
+
+/** 统计接口回报的缓存路径：跟随本机的 DSH_HOME，而不是写死某个用户的 /dsh-home。 */
+const CACHE_FILE = join(dshHome, 'storages', 'step-compact-stats.json')
 
 let checks = 0
 let failed = 0
@@ -340,7 +344,7 @@ const statsBody = {
 	top: [
 		{ sessionId: 'abcdef0123456789', title: '长会话 A', createdAt: Date.UTC(2024, 11, 1), compactions: 5, tokensSaved: 800000, lastTime: Date.UTC(2025, 0, 2, 3, 0, 0) },
 	],
-	cacheFile: '/dsh-home/storages/step-compact-stats.json',
+	cacheFile: CACHE_FILE,
 }
 
 {
@@ -383,7 +387,7 @@ const statsBody = {
 	includes(text, '长会话 A', '收益最高会话的标题')
 	includes(text, 'abcdef01', '会话 id 截短展示')
 	includes(text, '手动', 'turn=null 记为手动压缩')
-	includes(text, '/dsh-home/storages/step-compact-stats.json', '缓存路径可见')
+	includes(text, CACHE_FILE, '缓存路径可见')
 	includes(text, '最近一次读取失败：单会话读取失败：boom', '单会话失败不掩盖整体结果，但要可见')
 
 	// 参数表单

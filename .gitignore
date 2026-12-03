@@ -1,0 +1,12 @@
+# 本机环境覆盖（test/env.local.example 的副本），只影响测试，不参与打包
+test/env.local
+
+# 依赖与构建产物
+node_modules/
+*.tgz
+
+# 编辑器与系统垃圾
+.DS_Store
+*.swp
+.idea/
+.vscode/

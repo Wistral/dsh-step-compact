@@ -1,9 +1,9 @@
 /**
  * 最小的 React 垫片，只给 `client.js` 的单元测试用。
  *
- * 为什么自己写而不引 react：容器里既没有 `react` 也没有 `react-dom`
- * （`/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules` 里两者都没有），
- * 而客户端 bundle 里能 `require('react')` 是因为外壳在浏览器里播种了模块表。
+ * 为什么自己写而不引 react：DSH 的安装目录里既没有 `react` 也没有 `react-dom`
+ * （全局安装与 profile 依赖里都没有），而客户端 bundle 里能 `require('react')`
+ * 是因为外壳在浏览器里播种了模块表。
  * 所以测试侧提供一个同步渲染、按「树内位置」保存 hook 状态的近似实现：
  * 树形在每个状态下都是稳定的，位置即身份，足够覆盖本次要验的渲染逻辑。
  *

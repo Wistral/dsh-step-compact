@@ -13,10 +13,12 @@
  *
  * schemastery 从 profile 或 dsh 安装目录里取真实的那一份；都找不到就跳过（不误报失败）。
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, copyFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, copyFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+
+import { describeSearched, findSchemastery, schemasteryCandidates } from './env.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
@@ -34,12 +36,8 @@ const check = (label, ok, detail) => {
 	}
 }
 
-const dshHome = process.env.DSH_HOME ?? '/dsh-home'
-const candidates = [
-	join(dshHome, 'profiles', 'web', 'node_modules', '@deepseek-ai', 'schemastery'),
-	'/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery',
-]
-const realSchemastery = candidates.find((path) => existsSync(join(path, 'package.json')))
+const candidates = schemasteryCandidates()
+const realSchemastery = findSchemastery()
 
 /**
  * 造一个「插件已装到这里」的沙箱：拷贝本仓库的 index.js + 最小 package.json，
@@ -71,6 +69,8 @@ try {
 
 	if (realSchemastery === undefined) {
 		console.log(`SKIP  schemastery 不存在于 ${candidates.join(' / ')}，跳过「拿得到时是合法 schema」的断言`)
+		console.log(`      提示: 用 DSH_SCHEMASTERY=/path/to/@deepseek-ai/schemastery 显式指定，或 DSH_HOME=<dir> 指向已安装的 profile`)
+		console.log(`      探测结果: ${JSON.stringify(describeSearched())}`)
 	} else {
 		// 2) 把真实那一份放进插件自己的 node_modules（正规安装时的解析结果）
 		const withSchema = await import(makeSandbox({ withSchema: true, tag: 'schema' }).url)
